@@ -122,6 +122,7 @@ pub struct Surface {
 
     loop_handle: LoopHandle<'static, State>,
     thread_command: Sender<ThreadCommand>,
+    redraw_pending: Arc<AtomicBool>,
     thread_token: RegistrationToken,
     thread: Option<JoinHandle<()>>,
 
@@ -233,7 +234,7 @@ pub enum ThreadCommand {
     UpdateMirroring(Option<Output>),
     UpdateScreenFilter(ScreenFilter),
     VBlank(Option<DrmEventMetadata>),
-    ScheduleRender,
+    ScheduleRender(Arc<AtomicBool>),
     AdaptiveSyncAvailable(SyncSender<Result<VrrSupport>>),
     UseAdaptiveSync(AdaptiveSync),
     AllowFrameFlags(bool, FrameFlags),
@@ -362,6 +363,7 @@ impl Surface {
             overlay_plane_formats: None,
             loop_handle: evlh.clone(),
             thread_command: tx,
+            redraw_pending: Arc::default(),
             thread_token,
             thread: Some(thread),
             dpms: true,
@@ -406,7 +408,7 @@ impl Surface {
 
     pub fn schedule_render(&self) {
         if self.dpms {
-            let _ = self.thread_command.send(ThreadCommand::ScheduleRender);
+            enqueue_redraw(&self.thread_command, &self.redraw_pending);
         }
     }
 
@@ -471,6 +473,7 @@ impl Surface {
         self.feedback.clear();
         self.active.store(true, Ordering::SeqCst);
         self.dpms = true;
+        self.redraw_pending = Arc::default();
 
         let _ = self
             .thread_command
@@ -487,6 +490,9 @@ impl Surface {
             if on {
                 self.schedule_render();
             } else {
+                // Power-off cancels queued renders. Never merge a subsequent
+                // wakeup with a command still waiting ahead of DpmsOff.
+                self.redraw_pending = Arc::default();
                 let _ = self.thread_command.send(ThreadCommand::DpmsOff);
             }
         }
@@ -516,6 +522,18 @@ impl Drop for Surface {
                 info!("Thread {} terminated.", name)
             */
         }
+    }
+}
+
+// Only coalesce requests that have not yet reached the surface thread.
+// Its QueueState still controls timers and redraws during page flips.
+fn enqueue_redraw(sender: &Sender<ThreadCommand>, pending: &Arc<AtomicBool>) {
+    if !pending.swap(true, Ordering::AcqRel)
+        && sender
+            .send(ThreadCommand::ScheduleRender(pending.clone()))
+            .is_err()
+    {
+        pending.store(false, Ordering::Release);
     }
 }
 
@@ -626,7 +644,9 @@ fn surface_thread(
             Event::Msg(ThreadCommand::VBlank(metadata)) => {
                 state.on_vblank(metadata);
             }
-            Event::Msg(ThreadCommand::ScheduleRender) => {
+            Event::Msg(ThreadCommand::ScheduleRender(pending)) => {
+                // A request arriving after dequeue must be able to wake us again.
+                pending.swap(false, Ordering::AcqRel);
                 if !startup_done.load(Ordering::SeqCst) {
                     return;
                 }
@@ -2026,4 +2046,51 @@ fn postprocess_elements<'a>(
     )
     .map(CosmicElement::<GlMultiRenderer>::Postprocess)
     .collect::<Vec<_>>()
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_queues_one_redraw_until_dequeue() {
+        let (tx, rx) = channel();
+        let pending = Arc::default();
+        for _ in 0..100 {
+            enqueue_redraw(&tx, &pending);
+        }
+        let ThreadCommand::ScheduleRender(flag) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(rx.try_recv().is_err());
+        assert!(flag.swap(false, Ordering::AcqRel));
+        enqueue_redraw(&tx, &pending);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ThreadCommand::ScheduleRender(_))
+        ));
+    }
+
+    #[test]
+    fn a_power_cycle_does_not_swallow_the_wakeup() {
+        let (tx, rx) = channel();
+        let before = Arc::default();
+        enqueue_redraw(&tx, &before);
+        tx.send(ThreadCommand::DpmsOff).unwrap();
+        let after = Arc::default();
+        enqueue_redraw(&tx, &after);
+        let ThreadCommand::ScheduleRender(old) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        old.swap(false, Ordering::AcqRel);
+        assert!(after.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(ThreadCommand::DpmsOff)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ThreadCommand::ScheduleRender(_))
+        ));
+        drop(rx);
+        enqueue_redraw(&tx, &before);
+        assert!(!before.load(Ordering::Acquire));
+    }
 }
