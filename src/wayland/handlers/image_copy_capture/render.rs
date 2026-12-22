@@ -9,7 +9,7 @@ use smithay::{
             buffer_dimensions, buffer_type,
             damage::{Error as DTError, OutputDamageTracker, RenderOutputResult},
             element::{
-                RenderElement, UnderlyingStorage,
+                Element, RenderElement, UnderlyingStorage,
                 utils::{Relocate, RelocateRenderElement},
             },
             gles::{GlesError, GlesRenderbuffer},
@@ -209,6 +209,39 @@ where
     }))
 }
 
+pub struct CaptureTrackers<'a> {
+    pub buffer: &'a mut OutputDamageTracker,
+    source: &'a mut Option<Box<OutputDamageTracker>>,
+}
+
+impl<'a> CaptureTrackers<'a> {
+    fn split(self) -> (&'a mut OutputDamageTracker, &'a mut OutputDamageTracker) {
+        let source = self.source.get_or_insert_with(|| {
+            Box::new(OutputDamageTracker::from_mode_source(
+                self.buffer.mode().clone(),
+            ))
+        });
+        (self.buffer, source)
+    }
+}
+
+// Buffer repairs belong to this particular client buffer. Reporting them as
+// source changes makes clients copy the same damage between buffers forever.
+fn report_source_damage<'a>(
+    result: &mut RenderOutputResult<'a>,
+    source: &'a mut OutputDamageTracker,
+    elements: &[impl Element],
+) -> Result<(), OutputNoMode> {
+    if result.damage.is_some() {
+        let (changed, _) = source.damage_output(1, elements)?;
+        // Some(empty) still needs to wait for the repair fence and copy SHM.
+        // None means no rendering happened at all.
+        static UNCHANGED: Vec<Rectangle<i32, Physical>> = Vec::new();
+        result.damage = Some(changed.unwrap_or(&UNCHANGED));
+    }
+    Ok(())
+}
+
 pub fn render_session<F, R>(
     renderer: &mut R,
     session: &SessionData,
@@ -222,7 +255,7 @@ where
         &WlBuffer,
         &mut R,
         Option<&mut R::Framebuffer<'_>>,
-        &'d mut OutputDamageTracker,
+        CaptureTrackers<'d>,
         usize,
         Vec<Rectangle<i32, BufferCoords>>,
     ) -> Result<
@@ -270,7 +303,11 @@ where
         session_user_data.offscreen = None;
     }
 
-    let SessionUserData { dt, offscreen } = &mut *session_user_data;
+    let SessionUserData {
+        dt,
+        source_damage,
+        offscreen,
+    } = &mut *session_user_data;
     let mut fb = offscreen
         .as_mut()
         .map(|(_, tex)| renderer.bind(tex).map_err(DTError::Rendering))
@@ -279,7 +316,10 @@ where
         &frame.buffer(),
         renderer,
         fb.as_mut(),
-        dt,
+        CaptureTrackers {
+            buffer: dt,
+            source: source_damage,
+        },
         age,
         frame.damage(),
     )?;
@@ -334,7 +374,7 @@ pub fn render_workspace_to_buffer(
         buffer: &WlBuffer,
         renderer: &mut R,
         offscreen: Option<&mut R::Framebuffer<'_>>,
-        dt: &'d mut OutputDamageTracker,
+        trackers: CaptureTrackers<'d>,
         age: usize,
         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
         draw_cursor: bool,
@@ -387,7 +427,8 @@ pub fn render_workspace_to_buffer(
                 .collect()
         });
 
-        let (res, elements) = if let Ok(dmabuf) = get_dmabuf(buffer) {
+        let (dt, source) = trackers.split();
+        let (mut res, elements) = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf = dmabuf.clone();
             let mut fb = renderer.bind(&mut dmabuf).map_err(DTError::Rendering)?;
             render_workspace(
@@ -426,7 +467,17 @@ pub fn render_workspace_to_buffer(
             )?
         };
 
-        let buffers = render_element_buffers(renderer, &elements);
+        let repairs = elements
+            .iter()
+            .take_while(|elem| matches!(elem, CosmicElement::Damage(_)))
+            .count();
+        let real_elements = &elements[repairs..];
+        report_source_damage(&mut res, source, real_elements)?;
+        let buffers = if res.damage.is_some() {
+            render_element_buffers(renderer, real_elements)
+        } else {
+            Vec::new()
+        };
 
         Ok((res, buffers))
     }
@@ -575,7 +626,7 @@ pub fn render_window_to_buffer(
         buffer: &WlBuffer,
         renderer: &mut R,
         offscreen: Option<&mut R::Framebuffer<'_>>,
-        dt: &'d mut OutputDamageTracker,
+        trackers: CaptureTrackers<'d>,
         age: usize,
         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
         draw_cursor: bool,
@@ -609,33 +660,34 @@ pub fn render_window_to_buffer(
             .map(WindowCaptureElement::<R>::from)
             .collect();
 
-        let shell = common.shell.read();
+        let repairs = elements.len();
         let blur_strength = 9; // TODO
-        let seat = shell.seats.last_active().clone();
-        let pointer = seat.get_pointer().unwrap();
-        let pointer_loc = pointer.current_location().to_i32_round().as_global();
-        let mut location = None;
-        if let Some(element) = shell.element_for_surface(toplevel)
-            && pointer
-                .current_focus()
-                .and_then(|f| f.toplevel(&shell))
-                .as_ref()
-                == Some(toplevel)
-            && element.has_active_window(toplevel)
-            && let Some(workspace) = shell.space_for(element)
-            && let Some(geometry) = workspace.element_geometry(element)
-        {
-            let mut surface_geo = element.active_window_geometry().as_local();
-            surface_geo.loc += geometry.loc;
-            let global_geo = surface_geo.to_global(workspace.output());
-            if global_geo.contains(pointer_loc) {
-                location = Some((pointer_loc - global_geo.loc).as_logical().to_f64());
-            }
-        };
-        std::mem::drop(shell);
+        if draw_cursor {
+            let shell = common.shell.read();
+            let seat = shell.seats.last_active().clone();
+            let pointer = seat.get_pointer().unwrap();
+            let pointer_loc = pointer.current_location().to_i32_round().as_global();
+            let mut location = None;
+            if let Some(element) = shell.element_for_surface(toplevel)
+                && pointer
+                    .current_focus()
+                    .and_then(|f| f.toplevel(&shell))
+                    .as_ref()
+                    == Some(toplevel)
+                && element.has_active_window(toplevel)
+                && let Some(workspace) = shell.space_for(element)
+                && let Some(geometry) = workspace.element_geometry(element)
+            {
+                let mut surface_geo = element.active_window_geometry().as_local();
+                surface_geo.loc += geometry.loc;
+                let global_geo = surface_geo.to_global(workspace.output());
+                if global_geo.contains(pointer_loc) {
+                    location = Some((pointer_loc - global_geo.loc).as_logical().to_f64());
+                }
+            };
+            std::mem::drop(shell);
 
-        if let Some(location) = location {
-            if draw_cursor {
+            if let Some(location) = location {
                 cursor::draw_cursor(
                     renderer,
                     &seat,
@@ -655,28 +707,26 @@ pub fn render_window_to_buffer(
                         ));
                     },
                 );
-            }
 
-            // TODO cosmic-workspaces wants to omit, but metadata cursor capture in portal should
-            // still include dnd surface in window capture buffer?
-            if draw_cursor && let Some(dnd_icon) = get_dnd_icon(&seat) {
-                cursor::draw_dnd_icon(
-                    renderer,
-                    &dnd_icon.surface,
-                    (location + dnd_icon.offset.to_f64()).to_i32_round(),
-                    1.0,
-                    blur_strength,
-                    &mut |elem| {
-                        elements.push(
-                            RelocateRenderElement::from_element(
-                                CursorRenderElement::Surface(elem),
-                                Point::new(0, 0),
-                                Relocate::Relative,
+                if let Some(dnd_icon) = get_dnd_icon(&seat) {
+                    cursor::draw_dnd_icon(
+                        renderer,
+                        &dnd_icon.surface,
+                        (location + dnd_icon.offset.to_f64()).to_i32_round(),
+                        1.0,
+                        blur_strength,
+                        &mut |elem| {
+                            elements.push(
+                                RelocateRenderElement::from_element(
+                                    CursorRenderElement::Surface(elem),
+                                    Point::new(0, 0),
+                                    Relocate::Relative,
+                                )
+                                .into(),
                             )
-                            .into(),
-                        )
-                    },
-                );
+                        },
+                    );
+                }
             }
         }
 
@@ -694,7 +744,8 @@ pub fn render_window_to_buffer(
             None,
         );
 
-        let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
+        let (dt, source) = trackers.split();
+        let mut res = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf_clone = dmabuf.clone();
             let mut fb = renderer
                 .bind(&mut dmabuf_clone)
@@ -705,7 +756,13 @@ pub fn render_window_to_buffer(
             dt.render_output(renderer, fb, age, &elements, Color32F::TRANSPARENT)?
         };
 
-        let buffers = render_element_buffers(renderer, &elements);
+        let real_elements = &elements[repairs..];
+        report_source_damage(&mut res, source, real_elements)?;
+        let buffers = if res.damage.is_some() {
+            render_element_buffers(renderer, real_elements)
+        } else {
+            Vec::new()
+        };
 
         Ok((res, buffers))
     }
@@ -832,7 +889,7 @@ pub fn render_cursor_to_buffer(
         buffer: &WlBuffer,
         renderer: &mut R,
         offscreen: Option<&mut R::Framebuffer<'_>>,
-        dt: &'d mut OutputDamageTracker,
+        trackers: CaptureTrackers<'d>,
         age: usize,
         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
         common: &mut Common,
@@ -876,6 +933,7 @@ pub fn render_cursor_to_buffer(
             },
         );
 
+        let dt = trackers.buffer;
         let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf_clone = dmabuf.clone();
             let mut fb = renderer
@@ -965,5 +1023,50 @@ pub fn render_cursor_to_buffer(
             &common.event_loop_handle,
             common.clock.now(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::renderer::element::{
+        Kind,
+        solid::{SolidColorBuffer, SolidColorRenderElement},
+    };
+
+    #[test]
+    fn buffer_repairs_are_not_reported_as_source_changes() {
+        let mut source = OutputDamageTracker::new((320, 200), 1.0, Transform::Normal);
+        let full = vec![Rectangle::from_size((320, 200).into())];
+        let mut tile = SolidColorBuffer::new((32, 24), [1.0, 0.0, 0.0, 1.0]);
+        let mut capture = |tile: &SolidColorBuffer| {
+            let elements = [SolidColorRenderElement::from_buffer(
+                tile,
+                (8, 12),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            )];
+            let mut result = RenderOutputResult {
+                sync: SyncPoint::signaled(),
+                damage: Some(&full),
+                states: Default::default(),
+            };
+            report_source_damage(&mut result, &mut source, &elements).unwrap();
+            result
+                .damage
+                .expect("buffer repair must still be submitted")
+                .clone()
+        };
+
+        assert_eq!(capture(&tile), full);
+        // A second buffer needs a full copy but the source is unchanged.
+        assert!(capture(&tile).is_empty());
+        tile.set_color([0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(
+            capture(&tile),
+            [Rectangle::new((8, 12).into(), (32, 24).into())]
+        );
+        assert!(capture(&tile).is_empty());
     }
 }

@@ -23,6 +23,7 @@ pub type SessionData = Mutex<SessionUserData>;
 
 pub struct SessionUserData {
     pub dt: OutputDamageTracker,
+    pub source_damage: Option<Box<OutputDamageTracker>>,
     pub offscreen: Option<(ContextId<GlesTexture>, GlesRenderbuffer)>,
 }
 
@@ -30,6 +31,7 @@ impl SessionUserData {
     pub fn new(tracker: OutputDamageTracker) -> SessionUserData {
         SessionUserData {
             dt: tracker,
+            source_damage: None,
             offscreen: None,
         }
     }

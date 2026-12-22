@@ -1403,7 +1403,8 @@ where
                     session.user_data().get::<SessionData>().unwrap(),
                     frame,
                     output.current_transform(),
-                    |buffer, renderer, offscreen, dt, age, additional_damage| {
+                    |buffer, renderer, offscreen, trackers, age, additional_damage| {
+                        let dt = trackers.buffer;
                         let old_len = if !additional_damage.is_empty() {
                             let area = output
                                 .current_mode()
