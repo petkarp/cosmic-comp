@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, BorrowMut},
+    cell::Cell,
     sync::{LazyLock, Mutex},
 };
 
@@ -116,6 +117,10 @@ impl BlurShaders {
 }
 
 type BlurTexture<T> = Mutex<Option<T>>;
+
+// Intermediate passes overwrite this texture. Keep only the last size per
+// rendering thread and EGL share group, separate from the cached blur result.
+struct BlurScratch(Cell<Option<GlesTexture>>);
 
 #[derive(Debug)]
 pub struct BlurState {
@@ -279,12 +284,12 @@ impl BlurElement {
             && &state.region == region
             && state.src == src);
 
-        state.renderer_id = Some(renderer_id);
-        state.offset = params.offset;
-        state.passes = params.passes;
-        state.region = region.clone();
-        state.src = src;
         if dirty {
+            state.renderer_id = Some(renderer_id);
+            state.offset = params.offset;
+            state.passes = params.passes;
+            state.region.clone_from(region);
+            state.src = src;
             state.commit.increment();
         }
 
@@ -407,10 +412,19 @@ where
             texture_entry.as_ref().unwrap(),
         )
         .unwrap();
-        let mut off_texture = renderer
-            .as_mut()
-            .create_buffer(Fourcc::Abgr8888, tex_size)
-            .map_err(R::from_gles_error)?;
+        let scratch = renderer
+            .as_ref()
+            .egl_context()
+            .user_data()
+            .get::<BlurScratch>()
+            .and_then(|scratch| scratch.0.take());
+        let mut off_texture = match scratch.filter(|tex| tex.size() == tex_size) {
+            Some(tex) => tex,
+            None => renderer
+                .as_mut()
+                .create_buffer(Fourcc::Abgr8888, tex_size)
+                .map_err(R::from_gles_error)?,
+        };
         std::mem::drop(renderer);
 
         let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
@@ -426,6 +440,12 @@ where
             self.passes,
         )
         .map_err(R::from_gles_error)?;
+        let data = gles_frame.egl_context().user_data();
+        if let Some(scratch) = data.get::<BlurScratch>() {
+            scratch.0.set(Some(off_texture));
+        } else {
+            data.insert_if_missing(|| BlurScratch(Cell::new(Some(off_texture))));
+        }
 
         Ok(())
     }
