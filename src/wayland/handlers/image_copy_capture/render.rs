@@ -126,6 +126,26 @@ impl PendingImageCopyData {
     }
 }
 
+// Read one bounding rectangle to avoid a GPU synchronization per damage
+// rectangle. Source damage omits client repairs, so keep full copies for those.
+fn readback_region(
+    size: Size<i32, BufferCoords>,
+    damage: &[Rectangle<i32, BufferCoords>],
+    repairs: bool,
+) -> Rectangle<i32, BufferCoords> {
+    let full = Rectangle::from_size(size);
+    if repairs {
+        return full;
+    }
+    damage
+        .iter()
+        .copied()
+        .filter(|rect| rect.size.w > 0 && rect.size.h > 0)
+        .filter_map(|rect| full.intersection(rect))
+        .reduce(|a, b| a.merge(b))
+        .unwrap_or(full)
+}
+
 pub fn submit_buffer<R>(
     frame: Frame,
     renderer: &mut R,
@@ -152,39 +172,43 @@ where
     let buffer = frame.buffer();
     let buffer_size = buffer_dimensions(&buffer).unwrap();
 
+    let damage: Vec<_> = damage
+        .iter()
+        .map(|rect| {
+            rect.to_logical(1).to_buffer(
+                1,
+                transform.invert(),
+                &buffer_size.to_logical(1, transform),
+            )
+        })
+        .collect();
+
     if let Some(fb) = offscreen {
         assert!(matches!(buffer_type(&buffer), Some(BufferType::Shm)));
+        let region = readback_region(buffer_size, &damage, !frame.damage().is_empty());
         if let Err(err) = with_buffer_contents_mut(&buffer, |ptr, len, data| {
-            let offset = data.offset;
-            let width = data.width;
-            let height = data.height;
-            let stride = data.stride;
             let format = shm_format_to_fourcc(data.format)
                 .expect("We should be able to convert all hardcoded shm screencopy formats");
 
-            // number of bytes per pixel
-            // TODO: compute from data.format
-            let pixelsize = 4i32;
-
-            // ensure consistency, the SHM handler of smithay should ensure this
-            assert!((offset + (height - 1) * stride + width * pixelsize) as usize <= len);
-
-            // ensure rendering is done
             renderer.wait(&sync)?;
-
             let format = get_transparent(format).unwrap_or(format);
-            let mapping =
-                renderer.copy_framebuffer(fb, Rectangle::from_size(buffer_size), format)?;
+            let mapping = renderer.copy_framebuffer(fb, region, format)?;
             let gl_data = renderer.map_texture(&mapping)?;
-            assert!((width * height * pixelsize) as usize <= gl_data.len());
 
-            for i in 0..height {
+            // All advertised SHM formats use four bytes per pixel. The GPU
+            // mapping is tightly packed, but clients may pad individual rows.
+            let row = region.size.w as usize * 4;
+            let rows = region.size.h as usize;
+            let stride = data.stride as usize;
+            let start =
+                data.offset as usize + region.loc.y as usize * stride + region.loc.x as usize * 4;
+            assert!(rows > 0 && start + (rows - 1) * stride + row <= len);
+            assert!(rows * row <= gl_data.len());
+            for (i, src) in gl_data[..rows * row].chunks_exact(row).enumerate() {
+                // SAFETY: the region is clipped to the buffer and both extents
+                // were checked above. The mapping is separate from client SHM.
                 unsafe {
-                    std::ptr::copy_nonoverlapping::<u8>(
-                        gl_data.as_ptr().offset((width * pixelsize * i) as isize),
-                        ptr.offset((offset + stride * i) as isize),
-                        (width * pixelsize) as usize,
-                    );
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(start + i * stride), row);
                 }
             }
 
@@ -204,15 +228,7 @@ where
 
     Ok(Some(PendingImageCopyData {
         frame,
-        damage: Some(
-            damage
-                .iter()
-                .map(|rect| {
-                    let logical = rect.to_logical(1);
-                    logical.to_buffer(1, transform.invert(), &buffer_size.to_logical(1, transform))
-                })
-                .collect(),
-        ),
+        damage: Some(damage),
         sync,
         _buffers: buffers,
     }))
@@ -1088,6 +1104,29 @@ mod tests {
         Kind,
         solid::{SolidColorBuffer, SolidColorRenderElement},
     };
+
+    #[test]
+    fn readback_clips_and_merges_changes_and_preserves_repairs() {
+        let size = (640, 480).into();
+        let full = Rectangle::from_size(size);
+        let changes = [
+            Rectangle::new((10, 20).into(), (4, 8).into()),
+            Rectangle::new((20, 30).into(), (6, 10).into()),
+        ];
+        assert_eq!(
+            readback_region(size, &changes, false),
+            Rectangle::new((10, 20).into(), (16, 20).into())
+        );
+        let edge = Rectangle::new((630, 470).into(), (100, 100).into());
+        assert_eq!(
+            readback_region(size, &[edge], false),
+            Rectangle::new((630, 470).into(), (10, 10).into())
+        );
+        assert_eq!(readback_region(size, &changes, true), full);
+        assert_eq!(readback_region(size, &[], false), full);
+        let empty = Rectangle::new((10, 10).into(), (0, 5).into());
+        assert_eq!(readback_region(size, &[empty], false), full);
+    }
 
     #[test]
     fn buffer_repairs_are_not_reported_as_source_changes() {
