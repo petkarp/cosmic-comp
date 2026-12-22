@@ -348,6 +348,9 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn frame_aborted(&mut self, frame: FrameRef) {
+        if let Some(previews) = &mut self.common.pending_previews {
+            previews.retain(|(_, pending, _)| pending != &frame);
+        }
         let shell = self.common.shell.read();
         for mut output in shell.outputs().cloned() {
             output.remove_frame(&frame);
@@ -355,6 +358,13 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
+        // Destroying a session must not fail previously requested frames. These
+        // buffers are already current, so finish them before dropping the Session.
+        if let Some(previews) = &mut self.common.pending_previews {
+            for (_, frame, transform) in previews.extract_if(.., |(s, _, _)| s == &session) {
+                frame.success(transform, None, self.common.clock.now());
+            }
+        }
         match ImageCaptureSourceKind::from_source(&session.source()) {
             ImageCaptureSourceKind::Output(weak) => {
                 if let Some(mut output) = weak.upgrade() {

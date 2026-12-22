@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use calloop::LoopHandle;
+use calloop::{
+    LoopHandle,
+    timer::{TimeoutAction, Timer},
+};
 use smithay::{
     backend::{
         allocator::{Buffer, Fourcc, format::get_transparent},
@@ -20,14 +23,16 @@ use smithay::{
     desktop::space::SpaceElement,
     input::Seat,
     output::{Output, OutputNoMode},
-    reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    reexports::wayland_server::{Resource, protocol::wl_buffer::WlBuffer},
     utils::{
         Buffer as BufferCoords, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size,
         Transform,
     },
     wayland::{
         dmabuf::get_dmabuf,
-        image_copy_capture::{CaptureFailureReason, CursorSessionRef, Frame, SessionRef},
+        image_copy_capture::{
+            CaptureFailureReason, CursorSessionRef, Frame, ImageCopyCaptureHandler, SessionRef,
+        },
         seat::WaylandFocus,
         shm::{shm_format_to_fourcc, with_buffer_contents, with_buffer_contents_mut},
     },
@@ -79,7 +84,9 @@ where
 
 pub struct PendingImageCopyData {
     pub frame: Frame,
-    pub damage: Vec<smithay::utils::Rectangle<i32, BufferCoords>>,
+    // None means no copy was needed. Some(empty) means we repaired a
+    // client buffer and still have to complete the copy.
+    pub damage: Option<Vec<Rectangle<i32, BufferCoords>>>,
     pub sync: SyncPoint,
     // Hold reference so `wl_buffer` isn't released and sync point isn't signaled
     // until image copy completes.
@@ -197,13 +204,15 @@ where
 
     Ok(Some(PendingImageCopyData {
         frame,
-        damage: damage
-            .iter()
-            .map(|rect| {
-                let logical = rect.to_logical(1);
-                logical.to_buffer(1, transform.invert(), &buffer_size.to_logical(1, transform))
-            })
-            .collect(),
+        damage: Some(
+            damage
+                .iter()
+                .map(|rect| {
+                    let logical = rect.to_logical(1);
+                    logical.to_buffer(1, transform.invert(), &buffer_size.to_logical(1, transform))
+                })
+                .collect(),
+        ),
         sync,
         _buffers: buffers,
     }))
@@ -240,6 +249,29 @@ fn report_source_damage<'a>(
         result.damage = Some(changed.unwrap_or(&UNCHANGED));
     }
     Ok(())
+}
+
+fn finish_capture<'a, R, E>(
+    renderer: &mut R,
+    mut result: RenderOutputResult<'a>,
+    source: &'a mut OutputDamageTracker,
+    elements: &[E],
+) -> Result<
+    (
+        RenderOutputResult<'a>,
+        Vec<smithay::backend::renderer::utils::Buffer>,
+    ),
+    DTError<R::Error>,
+>
+where
+    R: AsGlowRenderer,
+    E: RenderElement<R>,
+{
+    if result.damage.is_none() {
+        return Ok((result, Vec::new()));
+    }
+    report_source_damage(&mut result, source, elements)?;
+    Ok((result, render_element_buffers(renderer, elements)))
 }
 
 pub fn render_session<F, R>(
@@ -324,6 +356,15 @@ where
         frame.damage(),
     )?;
 
+    if result.damage.is_none() {
+        return Ok(Some(PendingImageCopyData {
+            frame,
+            damage: None,
+            sync: result.sync,
+            _buffers: buffers,
+        }));
+    }
+
     submit_buffer(
         frame,
         renderer,
@@ -334,6 +375,45 @@ where
         buffers,
     )
     .map_err(DTError::Rendering)
+}
+
+// A client may immediately recycle a completed frame. Keep an unchanged
+// workspace/window capture pending instead of triggering another UI redraw.
+// Recheck all idle previews together; changed frames still complete immediately.
+fn finish_preview(
+    common: &mut Common,
+    session: &SessionRef,
+    data: PendingImageCopyData,
+    transform: Transform,
+) {
+    if data.damage.is_some() {
+        data.send_success_when_ready(transform, &common.event_loop_handle, common.clock.now());
+        return;
+    }
+    if common.pending_previews.is_none() {
+        let timer = Timer::from_duration(Duration::from_millis(16));
+        if let Err(err) = common
+            .event_loop_handle
+            .insert_source(timer, |_, _, state| {
+                let previews = state.common.pending_previews.take().unwrap_or_default();
+                for (session, frame, _) in previews {
+                    if !frame.has_failed() && frame.buffer().is_alive() {
+                        ImageCopyCaptureHandler::frame(state, &session, frame);
+                    }
+                }
+                TimeoutAction::Drop
+            })
+        {
+            warn!(?err, "Failed to schedule preview refresh");
+            data.send_success_when_ready(transform, &common.event_loop_handle, common.clock.now());
+            return;
+        }
+    }
+    common.pending_previews.get_or_insert_with(Vec::new).push((
+        session.clone(),
+        data.frame,
+        transform,
+    ));
 }
 
 pub fn render_workspace_to_buffer(
@@ -428,7 +508,7 @@ pub fn render_workspace_to_buffer(
         });
 
         let (dt, source) = trackers.split();
-        let (mut res, elements) = if let Ok(dmabuf) = get_dmabuf(buffer) {
+        let (res, elements) = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf = dmabuf.clone();
             let mut fb = renderer.bind(&mut dmabuf).map_err(DTError::Rendering)?;
             render_workspace(
@@ -471,15 +551,7 @@ pub fn render_workspace_to_buffer(
             .iter()
             .take_while(|elem| matches!(elem, CosmicElement::Damage(_)))
             .count();
-        let real_elements = &elements[repairs..];
-        report_source_damage(&mut res, source, real_elements)?;
-        let buffers = if res.damage.is_some() {
-            render_element_buffers(renderer, real_elements)
-        } else {
-            Vec::new()
-        };
-
-        Ok((res, buffers))
+        finish_capture(renderer, res, source, &elements[repairs..])
     }
 
     let draw_cursor = session.draw_cursor();
@@ -577,11 +649,7 @@ pub fn render_workspace_to_buffer(
     };
 
     if let Some(pending_image_copy_data) = result {
-        pending_image_copy_data.send_success_when_ready(
-            transform,
-            &common.event_loop_handle,
-            common.clock.now(),
-        );
+        finish_preview(common, session, pending_image_copy_data, transform);
     }
 }
 
@@ -745,7 +813,7 @@ pub fn render_window_to_buffer(
         );
 
         let (dt, source) = trackers.split();
-        let mut res = if let Ok(dmabuf) = get_dmabuf(buffer) {
+        let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf_clone = dmabuf.clone();
             let mut fb = renderer
                 .bind(&mut dmabuf_clone)
@@ -756,15 +824,7 @@ pub fn render_window_to_buffer(
             dt.render_output(renderer, fb, age, &elements, Color32F::TRANSPARENT)?
         };
 
-        let real_elements = &elements[repairs..];
-        report_source_damage(&mut res, source, real_elements)?;
-        let buffers = if res.damage.is_some() {
-            render_element_buffers(renderer, real_elements)
-        } else {
-            Vec::new()
-        };
-
-        Ok((res, buffers))
+        finish_capture(renderer, res, source, &elements[repairs..])
     }
 
     let common = &mut state.common;
@@ -851,11 +911,7 @@ pub fn render_window_to_buffer(
     };
 
     if let Some(pending_image_copy_data) = result {
-        pending_image_copy_data.send_success_when_ready(
-            Transform::Normal,
-            &common.event_loop_handle,
-            common.clock.now(),
-        );
+        finish_preview(common, session, pending_image_copy_data, Transform::Normal);
     }
 }
 
@@ -917,6 +973,7 @@ pub fn render_cursor_to_buffer(
             .map(WindowCaptureElement::from)
             .collect();
 
+        let repairs = elements.len();
         cursor::draw_cursor(
             renderer,
             seat,
@@ -933,7 +990,7 @@ pub fn render_cursor_to_buffer(
             },
         );
 
-        let dt = trackers.buffer;
+        let (dt, source) = trackers.split();
         let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
             let mut dmabuf_clone = dmabuf.clone();
             let mut fb = renderer
@@ -945,9 +1002,7 @@ pub fn render_cursor_to_buffer(
             dt.render_output(renderer, fb, age, &elements, [0.0, 0.0, 0.0, 0.0])?
         };
 
-        let buffers = render_element_buffers(renderer, &elements);
-
-        Ok((res, buffers))
+        finish_capture(renderer, res, source, &elements[repairs..])
     }
 
     let common = &mut state.common;

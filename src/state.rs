@@ -76,7 +76,7 @@ use smithay::{
             protocol::{wl_shm, wl_surface::WlSurface},
         },
     },
-    utils::{Clock, Monotonic, Point},
+    utils::{Clock, Monotonic, Point, Transform},
     wayland::{
         alpha_modifier::AlphaModifierState,
         background_effect::BackgroundEffectState,
@@ -88,7 +88,9 @@ use smithay::{
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
         image_capture_source::{OutputCaptureSourceState, ToplevelCaptureSourceState},
-        image_copy_capture::ImageCopyCaptureState,
+        image_copy_capture::{
+            Frame as CaptureFrame, ImageCopyCaptureState, SessionRef as CaptureSession,
+        },
         input_method::InputMethodManagerState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::OutputManagerState,
@@ -302,6 +304,8 @@ pub struct Common {
     pub output_capture_source_state: OutputCaptureSourceState,
     pub toplevel_capture_source_state: ToplevelCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
+    // Some while a shared preview refresh timer is armed, even if all frames were cancelled.
+    pub(crate) pending_previews: Option<Vec<(CaptureSession, CaptureFrame, Transform)>>,
     pub seat_state: SeatState<State>,
     pub session_lock_manager_state: SessionLockManagerState,
     pub idle_notifier_state: IdleNotifierState<State>,
@@ -827,6 +831,7 @@ impl State {
                 output_capture_source_state,
                 toplevel_capture_source_state,
                 image_copy_capture_state,
+                pending_previews: None,
                 shm_state,
                 cursor_shape_manager_state,
                 seat_state,
