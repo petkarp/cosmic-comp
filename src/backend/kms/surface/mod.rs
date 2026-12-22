@@ -39,7 +39,7 @@ use smithay::{
         },
         egl::EGLContext,
         renderer::{
-            Bind, Blit, BufferType, Frame, ImportDma, Offscreen, Renderer, RendererSuper, Texture,
+            Bind, Blit, BufferType, Frame, ImportDma, Renderer, RendererSuper, Texture,
             TextureFilter, buffer_dimensions, buffer_type,
             damage::Error as RenderError,
             element::{
@@ -50,9 +50,7 @@ use smithay::{
                     constrain_render_elements,
                 },
             },
-            gles::{
-                GlesRenderbuffer, GlesRenderer, GlesTexture, Uniform, element::TextureShaderElement,
-            },
+            gles::{GlesRenderer, GlesTexture, Uniform, element::TextureShaderElement},
             glow::GlowRenderer,
             multigpu::{ApiDevice, Error as MultiError, GpuManager},
             sync::SyncPoint,
@@ -1793,9 +1791,19 @@ fn send_screencopy_result<'a>(
         {
             None
         } else {
-            render_buffer =
-                Offscreen::<GlesRenderbuffer>::create_buffer(renderer, format, buffer_size)
+            // The SHM copy finishes before submission. Reuse this session's
+            // renderbuffer, but release the session lock before doing GPU work.
+            render_buffer = {
+                let mut data = session
+                    .user_data()
+                    .get::<SessionData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap();
+                data.ensure_offscreen(renderer, format, buffer_size)
                     .map_err(RenderError::<<GlMultiRenderer as RendererSuper>::Error>::Rendering)?;
+                data.offscreen.as_ref().unwrap().1.clone()
+            };
             Some(
                 renderer
                     .bind(&mut render_buffer)

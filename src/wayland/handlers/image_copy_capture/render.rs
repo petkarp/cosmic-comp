@@ -8,8 +8,8 @@ use smithay::{
     backend::{
         allocator::{Buffer, Fourcc, format::get_transparent},
         renderer::{
-            BufferType, Color32F, ExportMem, ImportAll, ImportMem, Offscreen, Renderer,
-            buffer_dimensions, buffer_type,
+            BufferType, Color32F, ExportMem, ImportAll, ImportMem, Offscreen, buffer_dimensions,
+            buffer_type,
             damage::{Error as DTError, OutputDamageTracker, RenderOutputResult},
             element::{
                 Element, RenderElement, UnderlyingStorage,
@@ -290,6 +290,26 @@ where
     Ok((result, render_element_buffers(renderer, elements)))
 }
 
+impl SessionUserData {
+    /// Returns true if the target has no valid previous contents.
+    pub(crate) fn ensure_offscreen<R: AsGlowRenderer>(
+        &mut self,
+        renderer: &mut R,
+        format: Fourcc,
+        size: Size<i32, BufferCoords>,
+    ) -> Result<bool, R::Error> {
+        let context = renderer.offscreen_context_id();
+        if self.offscreen.as_ref().is_some_and(|(id, target)| {
+            *id == context && target.size() == size && target.format() == Some(format)
+        }) {
+            return Ok(false);
+        }
+        let target = Offscreen::<GlesRenderbuffer>::create_buffer(renderer, format, size)?;
+        self.offscreen = Some((context, target));
+        Ok(true)
+    }
+}
+
 pub fn render_session<F, R>(
     renderer: &mut R,
     session: &SessionData,
@@ -327,22 +347,11 @@ where
         })
         .map_err(|_| DTError::OutputNoMode(OutputNoMode))?;
 
-        // Re-allocate if context id, size, or format are different
-        session_user_data
-            .offscreen
-            .take_if(|(context_id, renderbuffer)| {
-                renderer.glow_renderer().context_id() != *context_id
-                    || renderbuffer.size() != size
-                    || renderbuffer.format() != Some(format)
-            });
-
-        if session_user_data.offscreen.is_none() {
-            let renderbuffer = Offscreen::<GlesRenderbuffer>::create_buffer(renderer, format, size)
-                .map_err(DTError::Rendering)?;
-            session_user_data.offscreen =
-                Some((renderer.glow_renderer().context_id(), renderbuffer));
-            // If we're allocating a new offscreen buffer, we need to re-render everything
-            // (or copy the contexts of the shm buffer)
+        if session_user_data
+            .ensure_offscreen(renderer, format, size)
+            .map_err(DTError::Rendering)?
+        {
+            // New storage has no previous pixels to preserve.
             age = 0;
         }
     } else {

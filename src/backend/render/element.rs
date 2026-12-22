@@ -396,6 +396,10 @@ pub trait AsGlowRenderer:
     + Blit
 {
     fn glow_renderer(&self) -> &GlowRenderer;
+    /// Context that owns buffers allocated by Offscreen::create_buffer.
+    fn offscreen_context_id(&self) -> ContextId<GlesTexture> {
+        self.glow_renderer().context_id()
+    }
     fn glow_renderer_mut(&mut self) -> &mut GlowRenderer;
     fn glow_frame<'a, 'frame, 'buffer>(
         frame: &'a Self::Frame<'frame, 'buffer>,
@@ -443,6 +447,11 @@ impl AsGlowRenderer for GlowRenderer {
 }
 
 impl AsGlowRenderer for GlMultiRenderer<'_> {
+    fn offscreen_context_id(&self) -> ContextId<GlesTexture> {
+        self.target_as_ref()
+            .unwrap_or_else(|| self.glow_renderer())
+            .context_id()
+    }
     fn glow_renderer(&self) -> &GlowRenderer {
         self.as_ref()
     }
