@@ -1386,12 +1386,10 @@ impl Common {
         fn throttle(session_holder: &impl SessionHolder, is_xwayland: bool) -> Option<Duration> {
             if is_xwayland {
                 Some(Duration::ZERO)
-            } else if session_holder.sessions().is_empty()
-                && session_holder.cursor_sessions().is_empty()
-            {
-                THROTTLE
-            } else {
+            } else if session_holder.has_sessions() {
                 SCREENCOPY_THROTTLE
+            } else {
+                THROTTLE
             }
         }
 
@@ -1479,9 +1477,10 @@ impl Common {
                 .spaces_for_output(output)
                 .filter(|w| w.handle != active.handle)
             {
+                let space_throttle = throttle(space, false);
                 if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
                     let throttle = min(
-                        throttle(space, false),
+                        space_throttle,
                         throttle(&fs.surface, fs.surface.x11_surface().is_some()),
                     );
                     fs.surface.send_frame(output, time, throttle, |_, _| None);
@@ -1489,7 +1488,7 @@ impl Common {
                 space.mapped().for_each(|mapped| {
                     for (window, _) in mapped.windows() {
                         let throttle = min(
-                            throttle(space, false),
+                            space_throttle,
                             throttle(&window, window.x11_surface().is_some()),
                         );
                         window.send_frame(output, time, throttle, |_, _| None);

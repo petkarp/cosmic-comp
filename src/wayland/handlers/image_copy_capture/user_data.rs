@@ -43,7 +43,17 @@ pub struct ImageCopySessions {
     cursor_sessions: Vec<CursorSession>,
 }
 
+impl ImageCopySessions {
+    fn has_sessions(&self) -> bool {
+        !self.sessions.is_empty() || !self.cursor_sessions.is_empty()
+    }
+}
+
 pub trait SessionHolder {
+    fn has_sessions(&self) -> bool {
+        !self.sessions().is_empty() || !self.cursor_sessions().is_empty()
+    }
+
     fn add_session(&mut self, session: Session);
     fn remove_session(&mut self, session: &SessionRef);
     fn sessions(&self) -> Vec<SessionRef>;
@@ -60,6 +70,12 @@ pub trait FrameHolder {
 }
 
 impl SessionHolder for Output {
+    fn has_sessions(&self) -> bool {
+        self.user_data()
+            .get::<ImageCopySessionsData>()
+            .is_some_and(|sessions| sessions.borrow().has_sessions())
+    }
+
     fn add_session(&mut self, session: Session) {
         self.user_data()
             .insert_if_missing(ImageCopySessionsData::default);
@@ -152,6 +168,10 @@ impl FrameHolder for Output {
 }
 
 impl SessionHolder for Workspace {
+    fn has_sessions(&self) -> bool {
+        self.image_copy.has_sessions()
+    }
+
     fn add_session(&mut self, session: Session) {
         self.image_copy.sessions.push(session);
     }
@@ -184,6 +204,12 @@ impl SessionHolder for Workspace {
 }
 
 impl SessionHolder for CosmicSurface {
+    fn has_sessions(&self) -> bool {
+        self.user_data()
+            .get::<ImageCopySessionsData>()
+            .is_some_and(|sessions| sessions.borrow().has_sessions())
+    }
+
     fn add_session(&mut self, session: Session) {
         self.user_data()
             .insert_if_missing(ImageCopySessionsData::default);
