@@ -188,40 +188,28 @@ fn rasterize_svg_frame(frame: &SvgFrame, size: u32) -> Image {
     image
 }
 
-/// Indices (into `images`) of all frames sharing the resolution nearest to `size`.
-fn nearest_image_indices(size: u32, images: &[Image]) -> Vec<usize> {
-    // Follow the nominal size of the cursor to choose the nearest.
-    let nearest_image = images
+fn xcursor_frame_index(mut millis: u32, size: u32, images: &[Image]) -> usize {
+    // Match the nearest nominal size, then animate frames of that resolution.
+    let nearest = images
         .iter()
-        .min_by_key(|image| u32::abs_diff(size, image.size))
+        .min_by_key(|image| size.abs_diff(image.size))
         .unwrap();
-    let (width, height) = (nearest_image.width, nearest_image.height);
-
-    images
+    let mut frames = images
         .iter()
         .enumerate()
-        .filter(|(_, image)| image.width == width && image.height == height)
-        .map(|(i, _)| i)
-        .collect()
-}
-
-fn xcursor_frame_index(mut millis: u32, size: u32, images: &[Image]) -> usize {
-    let indices = nearest_image_indices(size, images);
-    let total: u32 = indices.iter().map(|&i| images[i].delay).sum();
-
+        .filter(|(_, image)| image.width == nearest.width && image.height == nearest.height);
+    let total: u32 = frames.clone().map(|(_, image)| image.delay).sum();
     if total == 0 {
-        return indices[0];
+        return frames.next().unwrap().0;
     }
     millis %= total;
-
-    for &i in &indices {
-        if millis <= images[i].delay {
+    for (i, image) in frames {
+        if millis <= image.delay {
             return i;
         }
-        millis -= images[i].delay;
+        millis -= image.delay;
     }
-
-    *indices.last().unwrap()
+    unreachable!("elapsed time is less than the animation duration")
 }
 
 fn svg_frame_index(mut millis: u32, frames: &[SvgFrame]) -> usize {
@@ -463,7 +451,6 @@ pub struct CursorStateInner {
     cursor_size: u32,
 
     cursors: HashMap<CursorIcon, Cursor>,
-    current_image: Option<Image>,
     image_cache: Vec<CachedFrame>,
 
     hidden: Option<HideReason>,
@@ -485,7 +472,7 @@ pub struct CursorStateInner {
 /// A rasterized cursor frame, keyed by `(shape, pixel size, frame index)`.
 struct CachedFrame {
     key: (CursorIcon, u32, usize),
-    image: Image,
+    hotspot: Point<i32, Logical>,
     buffer: MemoryRenderBuffer,
     unmagnified: bool,
 }
@@ -551,7 +538,6 @@ impl CursorStateInner {
         self.cursor_size = size;
         self.cursors.clear();
         self.image_cache.clear();
-        self.current_image = None;
     }
 
     /// Drop the rasterizations only a magnified cursor needed, once nothing has
@@ -738,7 +724,6 @@ impl CursorStateInner {
             cursor_theme: theme,
 
             cursors: HashMap::new(),
-            current_image: None,
             image_cache: Vec::new(),
 
             hidden: None,
@@ -838,9 +823,16 @@ pub fn draw_cursor<R>(
                     Transform::Normal,
                     None,
                 );
+                let hotspot =
+                    Point::<i32, BufferCoords>::from((image.xhot as i32, image.yhot as i32))
+                        .to_logical(
+                            actual_scale as i32,
+                            Transform::Normal,
+                            &Size::from((image.width as i32, image.height as i32)),
+                        );
                 state.image_cache.push(CachedFrame {
                     key,
-                    image,
+                    hotspot,
                     buffer,
                     unmagnified: size_px == unmagnified_px,
                 });
@@ -848,27 +840,14 @@ pub fn draw_cursor<R>(
             }
         };
 
-        let (frame, pointer_image) = {
-            let entry = &mut state.image_cache[index];
-            entry.unmagnified |= size_px == unmagnified_px;
-            (entry.image.clone(), entry.buffer.clone())
-        };
-        let actual_scale = (frame.size / state.size()).max(1);
-
-        let hotspot = Point::<i32, BufferCoords>::from((frame.xhot as i32, frame.yhot as i32))
-            .to_logical(
-                actual_scale as i32,
-                Transform::Normal,
-                &Size::from((frame.width as i32, frame.height as i32)),
-            );
-        state.current_image = Some(frame);
-
+        let entry = &mut state.image_cache[index];
+        entry.unmagnified |= size_px == unmagnified_px;
         push(
             CursorRenderElement::Static(
                 MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     location.to_physical(scale),
-                    &pointer_image,
+                    &entry.buffer,
                     None,
                     None,
                     None,
@@ -876,7 +855,7 @@ pub fn draw_cursor<R>(
                 )
                 .expect("Failed to import cursor bitmap"),
             ),
-            hotspot.to_physical_precise_round(scale),
+            entry.hotspot.to_physical_precise_round(scale),
         );
     } else if let CursorImageStatus::Surface(ref wl_surface) = cursor_status {
         draw_surface_cursor(renderer, wl_surface, location, scale, blur_strength, push);
@@ -1039,7 +1018,26 @@ fn hide_cursor(state: &mut State, seat: &Seat<State>, reason: HideReason) {
 
 #[cfg(test)]
 mod test {
-    use super::{HideReason, PointerEventKind};
+    use super::{HideReason, Image, PointerEventKind, xcursor_frame_index};
+
+    #[test]
+    fn cursor_frames_preserve_resolution_and_delay_boundaries() {
+        let frame = |size, delay| Image {
+            size,
+            width: size,
+            height: size,
+            delay,
+            xhot: 0,
+            yhot: 0,
+            pixels_rgba: vec![],
+            pixels_argb: vec![],
+        };
+        let images = [frame(24, 10), frame(48, 0), frame(24, 20)];
+        assert_eq!(xcursor_frame_index(10, 36, &images), 0);
+        assert_eq!(xcursor_frame_index(11, 24, &images), 2);
+        assert_eq!(xcursor_frame_index(30, 24, &images), 0);
+        assert_eq!(xcursor_frame_index(99, 48, &images), 1);
+    }
 
     #[test]
     fn touch_hidden_cursor_waits_for_movement() {
