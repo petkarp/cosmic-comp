@@ -23,6 +23,7 @@ pub struct Timings {
 
 #[derive(Debug)]
 pub struct PendingFrame {
+    planned_start: Option<Duration>,
     render_start: Time<Monotonic>,
     render_duration_elements: Option<Duration>,
     render_duration_draw: Option<Duration>,
@@ -134,8 +135,9 @@ impl Timings {
         self.vrr
     }
 
-    pub fn start_render(&mut self, clock: &Clock<Monotonic>) {
+    pub fn start_render(&mut self, clock: &Clock<Monotonic>, planned_start: Option<Duration>) {
         self.pending_frame = Some(PendingFrame {
+            planned_start,
             render_start: clock.now(),
             render_duration_elements: None,
             render_duration_draw: None,
@@ -180,10 +182,20 @@ impl Timings {
                 );
             }
             let interval = self.refresh_interval();
+            // Includes timer jitter and renderer acquisition, both outside submit_time().
+            let start_lag = frame.planned_start.map_or(Duration::ZERO, |planned| {
+                Duration::from(new_frame.render_start).saturating_sub(planned)
+            });
             if let Some(stats) = &mut self.stats {
+                stats.max_start_lag = stats.max_start_lag.max(start_lag);
                 stats.record(output, &new_frame, target, interval);
             }
-            self.update_margin(target, value.into());
+            self.update_margin(
+                target,
+                value.into(),
+                new_frame.presentation_submitted.into(),
+                start_lag,
+            );
             self.previous_frames.push_back(new_frame);
 
             if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
@@ -392,14 +404,26 @@ impl Timings {
 
     // A missed fixed refresh costs a whole interval. Temporarily start earlier
     // on this output, then return to the normal latency budget over clean frames.
-    fn update_margin(&mut self, target: Duration, presented: Duration) {
+    fn update_margin(
+        &mut self,
+        target: Duration,
+        presented: Duration,
+        submitted: Duration,
+        start_lag: Duration,
+    ) {
         let interval = self.refresh_interval();
         if self.vrr || target.is_zero() || interval.is_zero() || self.vendor == Some(0x10de) {
             return;
         }
+        let cap = Duration::from_millis(2).min(interval / 8);
         if presented.saturating_sub(target) > interval / 2 {
-            let cap = Duration::from_millis(2).min(interval / 8);
             self.extra_margin = (self.extra_margin + Duration::from_millis(1)).min(cap);
+        } else if start_lag >= Duration::from_millis(1)
+            && target.saturating_sub(submitted) < BASE_SAFETY_MARGIN / 2
+        {
+            // Recover some lost slack before a miss. A floor avoids accumulating
+            // latency on repeated small delays or double-counting render cost.
+            self.extra_margin = self.extra_margin.max((start_lag / 2).min(cap));
         } else {
             self.extra_margin = self.extra_margin.saturating_sub(Duration::from_micros(50));
         }
@@ -439,6 +463,7 @@ struct FrameStats {
     draw: Duration,
     submit: Duration,
     max_submit: Duration,
+    max_start_lag: Duration,
     targets: u32,
     late: u32,
     submitted_after_target: u32,
@@ -475,6 +500,7 @@ impl FrameStats {
                     avg_draw_us = (self.draw / self.count).as_micros() as u64,
                     avg_start_to_submit_us = (self.submit / self.count).as_micros() as u64,
                     max_start_to_submit_us = self.max_submit.as_micros() as u64,
+                    max_start_lag_us = self.max_start_lag.as_micros() as u64,
                     predicted = self.targets,
                     late = self.late,
                     submitted_after_target = self.submitted_after_target,
@@ -547,37 +573,82 @@ mod tests {
             });
         }
         assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(10)));
-        timings.update_margin(ms(0), ms(80));
-        timings.update_margin(ms(80), ms(81));
+        timings.update_margin(ms(0), ms(80), Duration::ZERO, Duration::ZERO);
+        timings.update_margin(ms(80), ms(81), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, ms(0));
-        timings.update_margin(ms(64), ms(80));
+        timings.update_margin(ms(64), ms(80), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(9)));
         for _ in 0..10 {
-            timings.update_margin(ms(64), ms(80));
+            timings.update_margin(ms(64), ms(80), Duration::ZERO, Duration::ZERO);
         }
         assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(8)));
         assert_eq!(timings.next_frame(ms(95)), (ms(96), ms(0)));
         for _ in 0..40 {
-            timings.update_margin(ms(80), ms(80));
+            timings.update_margin(ms(80), ms(80), Duration::ZERO, Duration::ZERO);
         }
         assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(10)));
+    }
+
+    #[test]
+    fn tight_presentation_advances_next_timer_without_changing_the_target() {
+        let ms = Duration::from_millis;
+        let mut timings = fixed_refresh();
+        timings.stats = Some(FrameStats::default());
+        for i in 1..=5 {
+            let target = ms(16 * i);
+            let planned = target - ms(5);
+            let start = if i == 5 { planned + ms(2) } else { planned };
+            timings.pending_frame = Some(PendingFrame {
+                planned_start: Some(planned),
+                render_start: start.into(),
+                render_duration_elements: None,
+                render_duration_draw: Some(ms(2)),
+                presentation_submitted: Some((start + ms(2)).into()),
+            });
+            timings.presented(target.into(), "test", target);
+        }
+        // Five 2 ms submissions normally leave a 5 ms lead. The last
+        // started 2 ms late and finished only 1 ms before the refresh.
+        assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(9)));
+        let stats = timings.stats.unwrap();
+        assert_eq!(stats.max_start_lag, ms(2));
+        assert_eq!(stats.late, 0);
+    }
+
+    #[test]
+    fn late_start_only_advances_tight_frames_and_does_not_stack() {
+        let mut timings = fixed_refresh();
+        let ms = Duration::from_millis;
+        timings.update_margin(ms(16), ms(16), ms(14), ms(2));
+        timings.update_margin(ms(16), ms(16), ms(15), Duration::ZERO);
+        assert_eq!(timings.extra_margin, Duration::ZERO);
+        for _ in 0..10 {
+            timings.update_margin(ms(16), ms(16), ms(15), ms(2));
+        }
+        assert_eq!(timings.extra_margin, ms(1));
+        timings.update_margin(ms(16), ms(16), ms(15), ms(9));
+        assert_eq!(timings.extra_margin, ms(2));
+        for _ in 0..40 {
+            timings.update_margin(ms(16), ms(16), ms(13), Duration::ZERO);
+        }
+        assert_eq!(timings.extra_margin, Duration::ZERO);
     }
 
     #[test]
     fn margin_respects_mode_changes_and_fast_displays() {
         let mut timings = fixed_refresh();
         let ms = Duration::from_millis;
-        timings.update_margin(ms(16), ms(32));
+        timings.update_margin(ms(16), ms(32), Duration::ZERO, Duration::ZERO);
         timings.set_refresh_interval(Some(ms(4)));
         assert_eq!(timings.extra_margin, ms(0));
-        timings.update_margin(ms(16), ms(20));
+        timings.update_margin(ms(16), ms(20), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, Duration::from_micros(500));
         timings.set_vrr(true);
-        timings.update_margin(ms(16), ms(20));
+        timings.update_margin(ms(16), ms(20), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, ms(0));
         timings.set_vrr(false);
         timings.vendor = Some(0x10de);
-        timings.update_margin(ms(16), ms(20));
+        timings.update_margin(ms(16), ms(20), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, ms(0));
     }
 

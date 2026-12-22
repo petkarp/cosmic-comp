@@ -1021,8 +1021,10 @@ impl SurfaceThreadState {
             };
         }
 
-        let (estimated_presentation, render_start) =
-            self.timings.next_frame(self.clock.now().into());
+        let now = self.clock.now().into();
+        let (estimated_presentation, render_start) = self.timings.next_frame(now);
+        // An immediate redraw has no planned sleep to compensate for.
+        let planned_start = (!render_start.is_zero()).then_some(now + render_start);
 
         let timer = if render_start.is_zero() {
             trace!("Running late for frame.");
@@ -1035,7 +1037,7 @@ impl SurfaceThreadState {
         let token = self
             .loop_handle
             .insert_source(timer, move |_time, _, state| {
-                if let Err(err) = state.redraw(estimated_presentation) {
+                if let Err(err) = state.redraw(estimated_presentation, planned_start) {
                     let name = state.output.name();
                     warn!(?name, "Failed to submit rendering: {:?}", err);
                     state.queue_redraw(true);
@@ -1076,7 +1078,11 @@ impl SurfaceThreadState {
     }
 
     #[profiling::function]
-    fn redraw(&mut self, estimated_presentation: Duration) -> Result<()> {
+    fn redraw(
+        &mut self,
+        estimated_presentation: Duration,
+        planned_start: Option<Duration>,
+    ) -> Result<()> {
         let Some(compositor) = self.compositor.as_mut() else {
             return Ok(());
         };
@@ -1104,7 +1110,7 @@ impl SurfaceThreadState {
                 .map_err(|err| anyhow::format_err!("Failed to create renderer: {:?}", err))?
         };
 
-        self.timings.start_render(&self.clock);
+        self.timings.start_render(&self.clock, planned_start);
 
         let mut additional_frame_flags = FrameFlags::empty();
         let mut remove_frame_flags = FrameFlags::empty();
