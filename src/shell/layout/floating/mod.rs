@@ -1460,7 +1460,11 @@ impl FloatingLayout {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.dirty.swap(false, Ordering::SeqCst) || !self.animations.is_empty()
+        self.animation_requested(crate::shell::AnimationQuery::Inspect)
+    }
+
+    pub(crate) fn animation_requested(&self, query: crate::shell::AnimationQuery) -> bool {
+        query.dirty(&self.dirty) || !self.animations.is_empty()
     }
 
     pub fn update_animation_state(&mut self) {

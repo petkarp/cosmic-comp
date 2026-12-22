@@ -541,10 +541,14 @@ impl Workspace {
     }
 
     pub fn animations_going(&self) -> bool {
+        self.animation_requested(crate::shell::AnimationQuery::Inspect)
+    }
+
+    pub(crate) fn animation_requested(&self, query: crate::shell::AnimationQuery) -> bool {
         self.tiling_layer.animations_going()
-            || self.floating_layer.animations_going()
+            || self.floating_layer.animation_requested(query)
             || self.fullscreen_surfaces.iter().any(|f| f.is_animating())
-            || self.dirty.swap(false, Ordering::SeqCst)
+            || query.dirty(&self.dirty)
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {

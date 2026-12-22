@@ -386,6 +386,26 @@ impl WorkspaceDelta {
     }
 }
 
+// Render threads can inspect animations, but only the main loop may consume
+// the last redraw. It fans that request out to the output and all its mirrors.
+#[derive(Clone, Copy)]
+pub(crate) enum AnimationQuery {
+    Inspect,
+    Schedule,
+}
+
+impl AnimationQuery {
+    fn dirty(self, flag: &std::sync::atomic::AtomicBool) -> bool {
+        if !flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match self {
+            Self::Inspect => true,
+            Self::Schedule => flag.swap(false, Ordering::AcqRel),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkspaceSet {
     previously_active: Option<(usize, WorkspaceDelta)>,
@@ -512,6 +532,25 @@ fn merge_workspaces(
 */
 
 impl WorkspaceSet {
+    fn animation_requested(&self, query: AnimationQuery, shared: bool, zoom_enabled: bool) -> bool {
+        shared
+            || self
+                .previously_active
+                .as_ref()
+                .is_some_and(|(_, delta)| delta.is_animating())
+            || self.sticky_layer.animation_requested(query)
+            || self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.animation_requested(query))
+            || (zoom_enabled
+                && self
+                    .output
+                    .user_data()
+                    .get::<Mutex<OutputZoomState>>()
+                    .is_some_and(|state| state.lock().unwrap().is_animating()))
+    }
+
     fn new(
         state: &mut WorkspaceUpdateGuard<'_, State>,
         output: &Output,
@@ -2445,34 +2484,47 @@ impl Shell {
             .unwrap_or_else(Rectangle::default)
     }
 
-    pub fn animations_going(&self) -> bool {
-        self.workspaces.sets.values().any(|set| {
-            set.previously_active
-                .as_ref()
-                .is_some_and(|(_, delta)| delta.is_animating())
-                || set.sticky_layer.animations_going()
-        }) || !matches!(
+    fn shared_animation(&self) -> bool {
+        // Overview and resize are shell-wide. A magnified cursor can straddle outputs.
+        !matches!(
             self.overview_mode,
             OverviewMode::None | OverviewMode::Active(_)
         ) || !matches!(
             self.resize_mode,
             ResizeMode::None | ResizeMode::Active(_, _)
-        ) || self
-            .workspaces
-            .spaces()
-            .any(|workspace| workspace.animations_going())
-            || self.zoom_state.as_ref().is_some_and(|_| {
-                self.outputs().any(|o| {
-                    o.user_data()
-                        .get::<Mutex<OutputZoomState>>()
-                        .is_some_and(|state| state.lock().unwrap().is_animating())
-                })
+        ) || self.seats.iter().any(|seat| {
+            seat.user_data()
+                .get::<crate::backend::render::cursor::CursorState>()
+                .is_some_and(|state| state.lock().unwrap().is_magnifying())
+        })
+    }
+
+    pub fn animations_going(&self) -> bool {
+        self.shared_animation()
+            || self.workspaces.sets.values().any(|set| {
+                set.animation_requested(AnimationQuery::Inspect, false, self.zoom_state.is_some())
             })
-            || self.seats.iter().any(|seat| {
-                seat.user_data()
-                    .get::<crate::backend::render::cursor::CursorState>()
-                    .is_some_and(|state| state.lock().unwrap().is_magnifying())
+    }
+
+    pub(crate) fn animation_outputs(&self) -> impl Iterator<Item = &Output> {
+        let shared = self.shared_animation();
+        self.workspaces
+            .sets
+            .iter()
+            .filter_map(move |(output, set)| {
+                set.animation_requested(AnimationQuery::Schedule, shared, self.zoom_state.is_some())
+                    .then_some(output)
             })
+    }
+
+    pub(crate) fn animations_going_on(&self, output: &Output) -> bool {
+        self.workspaces.sets.get(output).is_some_and(|set| {
+            set.animation_requested(
+                AnimationQuery::Inspect,
+                self.shared_animation(),
+                self.zoom_state.is_some(),
+            )
+        })
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
@@ -5466,4 +5518,58 @@ pub fn check_grab_preconditions(
     }
 
     Some(start_data)
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+    use smithay::output::{PhysicalProperties, Subpixel};
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn local_animation_and_final_damage_stay_on_their_output() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = WorkspaceState::<State>::new(&display.handle(), |_| true);
+        let mut update = state.update();
+        let mut make_set = |name: &str| {
+            let output = Output::new(
+                name.to_owned(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "test".into(),
+                    model: name.into(),
+                    serial_number: name.into(),
+                },
+            );
+            let mut set = WorkspaceSet::new(
+                &mut update,
+                &output,
+                false,
+                &Default::default(),
+                Default::default(),
+            );
+            set.add_empty_workspace(&mut update);
+            set.add_empty_workspace(&mut update);
+            set
+        };
+        let mut laptop = make_set("eDP-1");
+        let external = make_set("DP-4");
+        let schedule =
+            |set: &WorkspaceSet| set.animation_requested(AnimationQuery::Schedule, false, false);
+        laptop.previously_active = Some((1, WorkspaceDelta::Shortcut(Instant::now())));
+        assert!(schedule(&laptop));
+        assert!(!schedule(&external));
+        laptop.previously_active = None;
+        laptop.workspaces[0].dirty.store(true, Ordering::Release);
+        for _ in 0..2 {
+            assert!(laptop.animation_requested(AnimationQuery::Inspect, false, false));
+        }
+        assert!(!schedule(&external));
+        assert!(schedule(&laptop));
+        assert!(!schedule(&laptop));
+        for set in [&laptop, &external] {
+            assert!(set.animation_requested(AnimationQuery::Schedule, true, false));
+        }
+    }
 }
