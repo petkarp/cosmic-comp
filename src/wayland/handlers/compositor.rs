@@ -100,6 +100,7 @@ pub fn client_compositor_state(client: &Client) -> &CompositorClientState {
 struct FrametimeData {
     last_commit: Option<Time<Monotonic>>,
     last_diffs: VecDeque<Duration>,
+    total: Duration,
     estimation: Duration,
 }
 
@@ -107,9 +108,39 @@ impl Default for FrametimeData {
     fn default() -> Self {
         FrametimeData {
             last_commit: None,
-            last_diffs: VecDeque::with_capacity(100),
+            last_diffs: VecDeque::with_capacity(Self::WINDOW),
+            total: Duration::ZERO,
             estimation: Duration::MAX,
         }
+    }
+}
+
+impl FrametimeData {
+    const WINDOW: usize = 100;
+
+    fn record_interval(&mut self, diff: Duration) {
+        if self.last_diffs.len() == Self::WINDOW {
+            self.total -= self.last_diffs.pop_front().unwrap();
+        }
+        self.last_diffs.push_back(diff);
+        self.total += diff;
+        self.estimation = self.total / self.last_diffs.len() as u32;
+    }
+}
+
+#[test]
+fn rolling_estimate_matches_last_window() {
+    let mut data = FrametimeData::default();
+    let mut samples = Vec::new();
+    for i in 1..=305 {
+        let diff = Duration::from_nanos(i * i);
+        data.record_interval(diff);
+        samples.push(diff);
+        let recent = &samples[samples.len().saturating_sub(100)..];
+        assert_eq!(
+            data.estimation,
+            recent.iter().sum::<Duration>() / recent.len() as u32
+        );
     }
 }
 
@@ -245,15 +276,7 @@ impl CompositorHandler for State {
                     .unwrap();
                 if let Some(ref last) = data.last_commit {
                     let diff = Time::elapsed(last, now);
-                    data.last_diffs.push_back(diff);
-                    if data.last_diffs.len() > 100 {
-                        data.last_diffs.pop_front();
-                    }
-                    data.estimation = data
-                        .last_diffs
-                        .iter()
-                        .fold(Duration::ZERO, |acc, new| acc.saturating_add(*new))
-                        / (data.last_diffs.len() as u32);
+                    data.record_interval(diff);
                 }
                 data.last_commit = Some(now);
             });

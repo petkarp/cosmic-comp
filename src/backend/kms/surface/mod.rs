@@ -1090,13 +1090,14 @@ impl SurfaceThreadState {
                     const _30_FPS: Duration = Duration::from_nanos(1_000_000_000 / 30);
                     (
                         true,
-                        fullscreen_surface
-                            .surface
-                            .wl_surface()
-                            .is_some_and(|surface| {
-                                recursive_frame_time_estimation(&self.clock, &surface)
-                                    .is_some_and(|dur| dur <= _30_FPS)
-                            }),
+                        matches!(self.vrr_mode, AdaptiveSync::Enabled | AdaptiveSync::Force)
+                            && fullscreen_surface
+                                .surface
+                                .wl_surface()
+                                .is_some_and(|surface| {
+                                    recursive_frame_time_estimation(&self.clock, &surface)
+                                        .is_some_and(|dur| dur <= _30_FPS)
+                                }),
                         animations_going,
                     )
                 } else {
