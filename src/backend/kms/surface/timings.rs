@@ -15,6 +15,7 @@ pub struct Timings {
     vrr: bool,
     vendor: Option<u32>,
     stats: Option<FrameStats>,
+    extra_margin: Duration,
 
     pub pending_frame: Option<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
@@ -91,6 +92,7 @@ impl Timings {
             // RUST_LOG=cosmic_comp::backend::kms::surface::timings=info
             stats: tracing::enabled!(tracing::Level::INFO).then(FrameStats::default),
 
+            extra_margin: Duration::ZERO,
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }
@@ -109,6 +111,7 @@ impl Timings {
             .and_then(NonZeroU64::new);
 
         self.previous_frames.clear();
+        self.extra_margin = Duration::ZERO;
         if let Some(stats) = &mut self.stats {
             *stats = FrameStats::default();
         }
@@ -121,6 +124,9 @@ impl Timings {
     }
 
     pub fn set_vrr(&mut self, vrr: bool) {
+        if vrr != self.vrr {
+            self.extra_margin = Duration::ZERO;
+        }
         self.vrr = vrr;
     }
 
@@ -177,6 +183,7 @@ impl Timings {
             if let Some(stats) = &mut self.stats {
                 stats.record(output, &new_frame, target, interval);
             }
+            self.update_margin(target, value.into());
             self.previous_frames.push_back(new_frame);
 
             if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
@@ -383,6 +390,21 @@ impl Timings {
         now >= deadline
     }
 
+    // A missed fixed refresh costs a whole interval. Temporarily start earlier
+    // on this output, then return to the normal latency budget over clean frames.
+    fn update_margin(&mut self, target: Duration, presented: Duration) {
+        let interval = self.refresh_interval();
+        if self.vrr || target.is_zero() || interval.is_zero() || self.vendor == Some(0x10de) {
+            return;
+        }
+        if presented.saturating_sub(target) > interval / 2 {
+            let cap = Duration::from_millis(2).min(interval / 8);
+            self.extra_margin = (self.extra_margin + Duration::from_millis(1)).min(cap);
+        } else {
+            self.extra_margin = self.extra_margin.saturating_sub(Duration::from_micros(50));
+        }
+    }
+
     fn render_delay(&self, estimated_presentation_time: Duration) -> Duration {
         let Some(refresh_interval) = self.refresh_interval_ns else {
             return Duration::ZERO; // we don't know what to expect, so render immediately.
@@ -404,7 +426,7 @@ impl Timings {
             return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
         };
 
-        let margin = avg_submittime + BASE_SAFETY_MARGIN;
+        let margin = avg_submittime + BASE_SAFETY_MARGIN + self.extra_margin;
         estimated_presentation_time.saturating_sub(margin)
     }
 }
@@ -497,17 +519,71 @@ mod tests {
         assert_eq!(stats.submitted_after_target, 1);
     }
 
-    #[test]
-    fn presentation_target_is_absolute_but_render_timer_is_relative() {
-        let mut timings = Timings {
+    fn fixed_refresh() -> Timings {
+        Timings {
             refresh_interval_ns: NonZeroU64::new(16_000_000),
             min_refresh_interval_ns: None,
             vrr: false,
             vendor: None,
             stats: None,
+            extra_margin: Duration::ZERO,
             pending_frame: None,
             previous_frames: VecDeque::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn missed_refresh_advances_rendering_but_preserves_target_and_recovers() {
+        let mut timings = fixed_refresh();
+        let ms = Duration::from_millis;
+        for i in 1..=5 {
+            let end = ms(16 * i);
+            timings.previous_frames.push_back(Frame {
+                render_start: (end - ms(5)).into(),
+                render_duration_elements: Duration::ZERO,
+                render_duration_draw: ms(2),
+                presentation_submitted: (end - ms(3)).into(),
+                presentation_presented: end.into(),
+            });
+        }
+        assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(10)));
+        timings.update_margin(ms(0), ms(80));
+        timings.update_margin(ms(80), ms(81));
+        assert_eq!(timings.extra_margin, ms(0));
+        timings.update_margin(ms(64), ms(80));
+        assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(9)));
+        for _ in 0..10 {
+            timings.update_margin(ms(64), ms(80));
+        }
+        assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(8)));
+        assert_eq!(timings.next_frame(ms(95)), (ms(96), ms(0)));
+        for _ in 0..40 {
+            timings.update_margin(ms(80), ms(80));
+        }
+        assert_eq!(timings.next_frame(ms(81)), (ms(96), ms(10)));
+    }
+
+    #[test]
+    fn margin_respects_mode_changes_and_fast_displays() {
+        let mut timings = fixed_refresh();
+        let ms = Duration::from_millis;
+        timings.update_margin(ms(16), ms(32));
+        timings.set_refresh_interval(Some(ms(4)));
+        assert_eq!(timings.extra_margin, ms(0));
+        timings.update_margin(ms(16), ms(20));
+        assert_eq!(timings.extra_margin, Duration::from_micros(500));
+        timings.set_vrr(true);
+        timings.update_margin(ms(16), ms(20));
+        assert_eq!(timings.extra_margin, ms(0));
+        timings.set_vrr(false);
+        timings.vendor = Some(0x10de);
+        timings.update_margin(ms(16), ms(20));
+        assert_eq!(timings.extra_margin, ms(0));
+    }
+
+    #[test]
+    fn presentation_target_is_absolute_but_render_timer_is_relative() {
+        let mut timings = fixed_refresh();
         let last = Duration::from_secs(1234);
         let ms = Duration::from_millis;
         assert_eq!(timings.next_frame(last), (Duration::ZERO, Duration::ZERO));
