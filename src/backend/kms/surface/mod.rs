@@ -914,7 +914,8 @@ impl SurfaceThreadState {
 
             feedback.presented(clock, refresh, sequence as u64, flags);
 
-            self.timings.presented(clock);
+            self.timings
+                .presented(clock, &name, estimated_presentation_time);
 
             while let Ok(pending_image_copy_data) = frames.recv() {
                 pending_image_copy_data.send_success_when_ready(
@@ -991,8 +992,8 @@ impl SurfaceThreadState {
             };
         }
 
-        let estimated_presentation = self.timings.next_presentation_time(&self.clock);
-        let render_start = self.timings.next_render_time(&self.clock);
+        let (estimated_presentation, render_start) =
+            self.timings.next_frame(self.clock.now().into());
 
         let timer = if render_start.is_zero() {
             trace!("Running late for frame.");

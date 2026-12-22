@@ -4,7 +4,7 @@ use smithay::{
     backend::drm::DrmNode,
     utils::{Clock, Monotonic, Time},
 };
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 const BASE_SAFETY_MARGIN: Duration = Duration::from_millis(3);
 const SAMPLE_TIME_WINDOW: usize = 5;
@@ -14,6 +14,7 @@ pub struct Timings {
     min_refresh_interval_ns: Option<NonZeroU64>,
     vrr: bool,
     vendor: Option<u32>,
+    stats: Option<FrameStats>,
 
     pub pending_frame: Option<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
@@ -87,6 +88,8 @@ impl Timings {
             min_refresh_interval_ns,
             vrr,
             vendor,
+            // RUST_LOG=cosmic_comp::backend::kms::surface::timings=info
+            stats: tracing::enabled!(tracing::Level::INFO).then(FrameStats::default),
 
             pending_frame: None,
             previous_frames: VecDeque::new(),
@@ -106,6 +109,9 @@ impl Timings {
             .and_then(NonZeroU64::new);
 
         self.previous_frames.clear();
+        if let Some(stats) = &mut self.stats {
+            *stats = FrameStats::default();
+        }
     }
 
     pub fn set_min_refresh_interval(&mut self, min_interval: Option<Duration>) {
@@ -152,7 +158,7 @@ impl Timings {
         }
     }
 
-    pub fn presented(&mut self, value: Time<Monotonic>) {
+    pub fn presented(&mut self, value: Time<Monotonic>, output: &str, target: Duration) {
         if let Some(frame) = self.pending_frame.take() {
             let new_frame = Frame {
                 render_start: frame.render_start,
@@ -167,10 +173,14 @@ impl Timings {
                     new_frame.frame_time().as_millis()
                 );
             }
+            let interval = self.refresh_interval();
+            if let Some(stats) = &mut self.stats {
+                stats.record(output, &new_frame, target, interval);
+            }
             self.previous_frames.push_back(new_frame);
 
             if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
-                self.previous_frames = self.previous_frames.split_off(overflow + Self::CLEANUP);
+                self.previous_frames.drain(..overflow + Self::CLEANUP);
             }
         }
     }
@@ -279,9 +289,19 @@ impl Timings {
         1.0 / (secs / self.previous_frames.len() as f64)
     }
 
-    pub fn next_presentation_time(&self, clock: &Clock<Monotonic>) -> Duration {
-        let mut now = clock.now().into();
+    // The timer takes a delay, but feedback and estimated vblank need an
+    // absolute monotonic timestamp. Derive both from the same clock sample.
+    pub fn next_frame(&self, now: Duration) -> (Duration, Duration) {
+        let delay = self.presentation_delay(now);
+        let target = if delay.is_zero() {
+            Duration::ZERO
+        } else {
+            now + delay
+        };
+        (target, self.render_delay(delay))
+    }
 
+    fn presentation_delay(&self, mut now: Duration) -> Duration {
         let Some(refresh_interval_ns) = self.refresh_interval_ns else {
             return Duration::ZERO;
         };
@@ -363,7 +383,7 @@ impl Timings {
         now >= deadline
     }
 
-    pub fn next_render_time(&self, clock: &Clock<Monotonic>) -> Duration {
+    fn render_delay(&self, estimated_presentation_time: Duration) -> Duration {
         let Some(refresh_interval) = self.refresh_interval_ns else {
             return Duration::ZERO; // we don't know what to expect, so render immediately.
         };
@@ -371,7 +391,6 @@ impl Timings {
         const MIN_MARGIN: Duration = Duration::from_millis(3);
         let baseline = MIN_MARGIN.max(Duration::from_nanos(refresh_interval.get() / 2));
 
-        let estimated_presentation_time = self.next_presentation_time(clock);
         if estimated_presentation_time.is_zero() {
             return Duration::ZERO;
         }
@@ -387,5 +406,122 @@ impl Timings {
 
         let margin = avg_submittime + BASE_SAFETY_MARGIN;
         estimated_presentation_time.saturating_sub(margin)
+    }
+}
+
+#[derive(Default)]
+struct FrameStats {
+    start: Option<Time<Monotonic>>,
+    count: u32,
+    elements: Duration,
+    draw: Duration,
+    submit: Duration,
+    max_submit: Duration,
+    targets: u32,
+    late: u32,
+    submitted_after_target: u32,
+}
+
+impl FrameStats {
+    fn record(&mut self, output: &str, frame: &Frame, target: Duration, interval: Duration) {
+        let Some(start) = self.start else {
+            self.start = Some(frame.presentation_presented);
+            return;
+        };
+        self.count += 1;
+        self.elements += frame.render_duration_elements;
+        self.draw += frame.render_duration_draw;
+        self.submit += frame.submit_time();
+        self.max_submit = self.max_submit.max(frame.submit_time());
+        // Ignore small timestamp jitter and frames with no predicted vblank.
+        if !target.is_zero() && !interval.is_zero() {
+            self.targets += 1;
+            if Duration::from(frame.presentation_submitted) > target {
+                self.submitted_after_target += 1;
+            }
+            if Duration::from(frame.presentation_presented) > target + interval / 2 {
+                self.late += 1;
+            }
+        }
+        if self.count == 120 {
+            let elapsed = Time::elapsed(&start, frame.presentation_presented);
+            if !elapsed.is_zero() {
+                info!(
+                    output,
+                    fps = self.count as f64 / elapsed.as_secs_f64(),
+                    avg_elements_us = (self.elements / self.count).as_micros() as u64,
+                    avg_draw_us = (self.draw / self.count).as_micros() as u64,
+                    avg_start_to_submit_us = (self.submit / self.count).as_micros() as u64,
+                    max_start_to_submit_us = self.max_submit.as_micros() as u64,
+                    predicted = self.targets,
+                    late = self.late,
+                    submitted_after_target = self.submitted_after_target,
+                    "KMS frame stats"
+                );
+            }
+            *self = Self {
+                start: Some(frame.presentation_presented),
+                ..Self::default()
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_distinguish_late_submissions_from_late_presentations() {
+        let ms = Duration::from_millis;
+        let mut stats = FrameStats::default();
+        for (submitted, presented, target) in [
+            (1, 16, 0),
+            (20, 33, 32),
+            (46, 64, 48),
+            (81, 96, 80),
+            (99, 112, 0),
+        ] {
+            let frame = Frame {
+                render_start: ms(submitted - 1).into(),
+                render_duration_elements: Duration::ZERO,
+                render_duration_draw: ms(1),
+                presentation_submitted: ms(submitted).into(),
+                presentation_presented: ms(presented).into(),
+            };
+            stats.record("test", &frame, ms(target), ms(16));
+        }
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.targets, 3);
+        assert_eq!(stats.late, 2);
+        assert_eq!(stats.submitted_after_target, 1);
+    }
+
+    #[test]
+    fn presentation_target_is_absolute_but_render_timer_is_relative() {
+        let mut timings = Timings {
+            refresh_interval_ns: NonZeroU64::new(16_000_000),
+            min_refresh_interval_ns: None,
+            vrr: false,
+            vendor: None,
+            stats: None,
+            pending_frame: None,
+            previous_frames: VecDeque::new(),
+        };
+        let last = Duration::from_secs(1234);
+        let ms = Duration::from_millis;
+        assert_eq!(timings.next_frame(last), (Duration::ZERO, Duration::ZERO));
+        timings.previous_frames.push_back(Frame {
+            render_start: last.into(),
+            render_duration_elements: Duration::ZERO,
+            render_duration_draw: Duration::ZERO,
+            presentation_submitted: last.into(),
+            presentation_presented: last.into(),
+        });
+        assert_eq!(timings.next_frame(last + ms(2)), (last + ms(16), ms(3)));
+        assert_eq!(timings.next_frame(last + ms(15)), (last + ms(16), ms(0)));
+        assert_eq!(timings.next_frame(last + ms(19)), (last + ms(32), ms(2)));
+        timings.set_vrr(true);
+        assert_eq!(timings.next_frame(last + ms(19)), (ms(0), ms(0)));
     }
 }
