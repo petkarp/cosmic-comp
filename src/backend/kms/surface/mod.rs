@@ -861,37 +861,38 @@ impl SurfaceThreadState {
             && self.mirroring.is_none()
         {
             let name = self.output.name();
-            let message = if let Some(presentation_time) = presentation_time {
-                let misprediction_s =
-                    presentation_time.as_secs_f64() - estimated_presentation_time.as_secs_f64();
-                tracy_client::Client::running().unwrap().plot(
-                    self.presentation_misprediction_plot_name,
-                    misprediction_s * 1000.,
-                );
-
-                let now = Duration::from(now);
-                if presentation_time > now {
-                    let diff = presentation_time - now;
+            if tracy_client::Client::is_connected() {
+                let message = if let Some(presentation_time) = presentation_time {
+                    let misprediction_s =
+                        presentation_time.as_secs_f64() - estimated_presentation_time.as_secs_f64();
                     tracy_client::Client::running().unwrap().plot(
-                        self.time_since_presentation_plot_name,
-                        -diff.as_secs_f64() * 1000.,
+                        self.presentation_misprediction_plot_name,
+                        misprediction_s * 1000.,
                     );
-                    format!("vblank on {name}, presentation is {diff:?} later")
+
+                    let now = Duration::from(now);
+                    if presentation_time > now {
+                        let diff = presentation_time - now;
+                        tracy_client::Client::running().unwrap().plot(
+                            self.time_since_presentation_plot_name,
+                            -diff.as_secs_f64() * 1000.,
+                        );
+                        format!("vblank on {name}, presentation is {diff:?} later")
+                    } else {
+                        let diff = now - presentation_time;
+                        tracy_client::Client::running().unwrap().plot(
+                            self.time_since_presentation_plot_name,
+                            diff.as_secs_f64() * 1000.,
+                        );
+                        format!("vblank on {name}, presentation was {diff:?} ago")
+                    }
                 } else {
-                    let diff = now - presentation_time;
-                    tracy_client::Client::running().unwrap().plot(
-                        self.time_since_presentation_plot_name,
-                        diff.as_secs_f64() * 1000.,
-                    );
-                    format!("vblank on {name}, presentation was {diff:?} ago")
-                }
-            } else {
-                format!("vblank on {name}, presentation time unknown")
-            };
-            tracy_client::Client::running()
-                .unwrap()
-                .message(&message, 0);
-
+                    format!("vblank on {name}, presentation time unknown")
+                };
+                tracy_client::Client::running()
+                    .unwrap()
+                    .message(&message, 0);
+            }
             let (clock, flags) = if let Some(tp) = presentation_time {
                 (
                     tp.into(),
