@@ -74,7 +74,6 @@ impl WinitState {
                     .with_context(|| "Failed to submit buffer for display")?;
                 state.send_frames(&self.output, None);
                 state.update_primary_output(&self.output, &states);
-                state.send_dmabuf_feedback(&self.output, &states, |_| None);
                 if damage.is_some() {
                     let mut output_presentation_feedback = state
                         .shell

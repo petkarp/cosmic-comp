@@ -997,6 +997,24 @@ impl FromDecorationPreference for Mode {
     }
 }
 
+// Keep one owned copy per dispatch. Consecutive windows usually share a GPU,
+// but a different output or a later dispatch may have different plane formats.
+struct FeedbackCache<'a, F> {
+    display: &'a DisplayHandle,
+    lookup: F,
+    last: Option<(DrmNode, SurfaceDmabufFeedback)>,
+}
+
+impl<F: FnMut(DrmNode) -> Option<SurfaceDmabufFeedback>> FeedbackCache<'_, F> {
+    fn for_surface(&mut self, surface: &WlSurface) -> Option<&SurfaceDmabufFeedback> {
+        let node = advertised_node_for_surface(surface, self.display)?;
+        if self.last.as_ref().is_none_or(|(cached, _)| *cached != node) {
+            self.last = Some((node, (self.lookup)(node)?));
+        }
+        self.last.as_ref().map(|(_, feedback)| feedback)
+    }
+}
+
 fn primary_scanout_output_compare<'a>(
     current_output: &'a Output,
     current_state: &RenderElementState,
@@ -1123,17 +1141,20 @@ impl Common {
         &self,
         output: &Output,
         render_element_states: &RenderElementStates,
-        mut dmabuf_feedback: impl FnMut(DrmNode) -> Option<SurfaceDmabufFeedback>,
+        dmabuf_feedback: impl FnMut(DrmNode) -> Option<SurfaceDmabufFeedback>,
     ) {
         // NOTE: Keep in sync with surface iteration in `render_input_order_internal`
 
+        let mut cache = FeedbackCache {
+            display: &self.display_handle,
+            lookup: dmabuf_feedback,
+            last: None,
+        };
         let shell = self.shell.read();
 
         if let Some(session_lock) = shell.session_lock.as_ref()
             && let Some(lock_surface) = session_lock.surfaces.get(output)
-            && let Some(feedback) =
-                advertised_node_for_surface(lock_surface.wl_surface(), &self.display_handle)
-                    .and_then(&mut dmabuf_feedback)
+            && let Some(feedback) = cache.for_surface(lock_surface.wl_surface())
         {
             send_dmabuf_feedback_surface_tree(
                 lock_surface.wl_surface(),
@@ -1158,9 +1179,7 @@ impl Common {
             let cursor_status = seat.cursor_image_status();
 
             if let CursorImageStatus::Surface(wl_surface) = cursor_status
-                && let Some(feedback) =
-                    advertised_node_for_surface(&wl_surface, &self.display_handle)
-                        .and_then(&mut dmabuf_feedback)
+                && let Some(feedback) = cache.for_surface(&wl_surface)
             {
                 send_dmabuf_feedback_surface_tree(
                     &wl_surface,
@@ -1181,9 +1200,7 @@ impl Common {
             }
 
             if let Some(icon) = get_dnd_icon(seat)
-                && let Some(feedback) =
-                    advertised_node_for_surface(&icon.surface, &self.display_handle)
-                        .and_then(&mut dmabuf_feedback)
+                && let Some(feedback) = cache.for_surface(&icon.surface)
             {
                 send_dmabuf_feedback_surface_tree(
                     &icon.surface,
@@ -1207,16 +1224,12 @@ impl Common {
                 && let Some(grab_state) = move_grab.lock().unwrap().as_ref()
             {
                 for (window, _) in grab_state.element().windows() {
-                    if let Some(feedback) = window
-                        .wl_surface()
-                        .and_then(|wl_surface| {
-                            advertised_node_for_surface(&wl_surface, &self.display_handle)
-                        })
-                        .and_then(&mut dmabuf_feedback)
+                    if let Some(wl_surface) = window.wl_surface()
+                        && let Some(feedback) = cache.for_surface(&wl_surface)
                     {
                         window.send_dmabuf_feedback(
                             output,
-                            &feedback,
+                            feedback,
                             render_element_states,
                             surface_primary_scanout_output,
                         );
@@ -1234,16 +1247,12 @@ impl Common {
             .mapped()
             .for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    if let Some(feedback) = window
-                        .wl_surface()
-                        .and_then(|wl_surface| {
-                            advertised_node_for_surface(&wl_surface, &self.display_handle)
-                        })
-                        .and_then(&mut dmabuf_feedback)
+                    if let Some(wl_surface) = window.wl_surface()
+                        && let Some(feedback) = cache.for_surface(&wl_surface)
                     {
                         window.send_dmabuf_feedback(
                             output,
-                            &feedback,
+                            feedback,
                             render_element_states,
                             surface_primary_scanout_output,
                         );
@@ -1253,33 +1262,24 @@ impl Common {
 
         if let Some(active) = shell.active_space(output) {
             if let Some(fs) = active.get_fullscreen(shell.seats.last_active())
-                && let Some(feedback) = fs
-                    .surface
-                    .wl_surface()
-                    .and_then(|wl_surface| {
-                        advertised_node_for_surface(&wl_surface, &self.display_handle)
-                    })
-                    .and_then(&mut dmabuf_feedback)
+                && let Some(wl_surface) = fs.surface.wl_surface()
+                && let Some(feedback) = cache.for_surface(&wl_surface)
             {
                 fs.surface.send_dmabuf_feedback(
                     output,
-                    &feedback,
+                    feedback,
                     render_element_states,
                     surface_primary_scanout_output,
                 );
             }
             active.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    if let Some(feedback) = window
-                        .wl_surface()
-                        .and_then(|wl_surface| {
-                            advertised_node_for_surface(&wl_surface, &self.display_handle)
-                        })
-                        .and_then(&mut dmabuf_feedback)
+                    if let Some(wl_surface) = window.wl_surface()
+                        && let Some(feedback) = cache.for_surface(&wl_surface)
                     {
                         window.send_dmabuf_feedback(
                             output,
-                            &feedback,
+                            feedback,
                             render_element_states,
                             surface_primary_scanout_output,
                         );
@@ -1290,9 +1290,7 @@ impl Common {
 
         shell.override_redirect_windows.iter().for_each(|or| {
             if let Some(wl_surface) = or.wl_surface()
-                && let Some(feedback) =
-                    advertised_node_for_surface(&wl_surface, &self.display_handle)
-                        .and_then(&mut dmabuf_feedback)
+                && let Some(feedback) = cache.for_surface(&wl_surface)
             {
                 send_dmabuf_feedback_surface_tree(
                     &wl_surface,
@@ -1315,10 +1313,7 @@ impl Common {
 
         let map = smithay::desktop::layer_map_for_output(output);
         for layer_surface in map.layers() {
-            if let Some(feedback) =
-                advertised_node_for_surface(layer_surface.wl_surface(), &self.display_handle)
-                    .and_then(&mut dmabuf_feedback)
-            {
+            if let Some(feedback) = cache.for_surface(layer_surface.wl_surface()) {
                 layer_surface.send_dmabuf_feedback(
                     output,
                     surface_primary_scanout_output,
