@@ -174,7 +174,7 @@ pub type GbmDrmOutput = DrmOutput<
     GbmFramebufferExporter<DrmDeviceFd>,
     Option<(
         OutputPresentationFeedback,
-        Receiver<PendingImageCopyData>,
+        Option<Receiver<PendingImageCopyData>>,
         Duration,
     )>,
     DrmDeviceFd,
@@ -917,7 +917,7 @@ impl SurfaceThreadState {
             self.timings
                 .presented(clock, &name, estimated_presentation_time);
 
-            while let Ok(pending_image_copy_data) = frames.recv() {
+            for pending_image_copy_data in frames.into_iter().flatten() {
                 pending_image_copy_data.send_success_when_ready(
                     self.output.current_transform(),
                     &self.loop_handle,
@@ -1370,7 +1370,8 @@ impl SurfaceThreadState {
 
         match res {
             Ok(frame_result) => {
-                let (tx, rx) = std::sync::mpsc::channel();
+                // Most frames have no capture client waiting for presentation.
+                let (tx, rx) = (!frames.is_empty()).then(std::sync::mpsc::channel).unzip();
 
                 let feedback = if !frame_result.is_empty && self.mirroring.is_none() {
                     Some((
@@ -1413,22 +1414,23 @@ impl SurfaceThreadState {
                             };
                         }
 
-                        let now = self.clock.now();
-                        for (session, frame, res) in frames {
-                            if let Err(err) = send_screencopy_result(
-                                &mut renderer,
-                                &self.output,
-                                &mut pre_postprocess_data,
-                                &tx,
-                                &frame_result,
-                                &elements,
-                                (&session, frame, res),
-                                now.into(),
-                            ) {
-                                tracing::warn!(?err, "Failed to screencopy");
+                        if let Some(tx) = tx {
+                            let now = self.clock.now();
+                            for (session, frame, res) in frames {
+                                if let Err(err) = send_screencopy_result(
+                                    &mut renderer,
+                                    &self.output,
+                                    &mut pre_postprocess_data,
+                                    &tx,
+                                    &frame_result,
+                                    &elements,
+                                    (&session, frame, res),
+                                    now.into(),
+                                ) {
+                                    tracing::warn!(?err, "Failed to screencopy");
+                                }
                             }
                         }
-
                         if self.mirroring.is_none() {
                             // If postprocessing, use states from first render
                             let states = pre_postprocess_data.states.unwrap_or(frame_result.states);

@@ -78,7 +78,7 @@ pub type LockedGbmDrmOutputManager<'a> = LockedDrmOutputManager<
     GbmFramebufferExporter<DrmDeviceFd>,
     Option<(
         OutputPresentationFeedback,
-        Receiver<PendingImageCopyData>,
+        Option<Receiver<PendingImageCopyData>>,
         Duration,
     )>,
     DrmDeviceFd,
@@ -89,7 +89,7 @@ pub type GbmDrmOutputManager = DrmOutputManager<
     GbmFramebufferExporter<DrmDeviceFd>,
     Option<(
         OutputPresentationFeedback,
-        Receiver<PendingImageCopyData>,
+        Option<Receiver<PendingImageCopyData>>,
         Duration,
     )>,
     DrmDeviceFd,
