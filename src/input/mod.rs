@@ -214,6 +214,40 @@ impl ModifiersShortcutQueue {
     }
 }
 
+// Cursor elements are emitted on every output, even when the hotspot is
+// on a neighbor. Include the old position so a departing cursor gets erased.
+fn cursor_clear_of_output(
+    rect: Rectangle<i32, Global>,
+    old: Point<f64, Global>,
+    new: Point<f64, Global>,
+    radius: f64,
+) -> bool {
+    let rect = rect.to_f64();
+    [old, new].into_iter().all(|p| {
+        p.x + radius < rect.loc.x
+            || p.x - radius > rect.loc.x + rect.size.w
+            || p.y + radius < rect.loc.y
+            || p.y - radius > rect.loc.y + rect.size.h
+    })
+}
+
+#[test]
+fn cursor_motion_respects_both_edges_of_a_move() {
+    let other = Rectangle::new((-1920, 0).into(), (1920, 1080).into());
+    let far = (100.5, 800.).into();
+    let near = (24., 800.).into();
+    assert!(cursor_clear_of_output(other, far, far, 24.));
+    assert!(!cursor_clear_of_output(other, near, far, 24.));
+    assert!(!cursor_clear_of_output(other, far, near, 24.));
+    assert!(!cursor_clear_of_output(other, far, far, 128.));
+}
+
+enum InputRedraw {
+    All,
+    Pointer(Output),
+    ClientCommit,
+}
+
 impl State {
     #[profiling::function]
     pub fn process_input_event<B: InputBackend>(
@@ -222,6 +256,32 @@ impl State {
         backend_id: InputBackendId,
     ) where
         <B as InputBackend>::Device: 'static,
+    {
+        let virtual_keyboard = matches!(backend_id, InputBackendId::VirtualKeyboard);
+        // Early returns, grabs and compositor actions retain the conservative default.
+        let mut redraw = InputRedraw::All;
+        self.dispatch_input_event(event, backend_id, &mut redraw);
+        if !virtual_keyboard && let crate::state::BackendData::Kms(kms) = &mut self.backend {
+            match redraw {
+                InputRedraw::All => {
+                    for output in self.common.shell.read().outputs() {
+                        kms.schedule_render(output);
+                    }
+                }
+                // KMS also schedules any mirrors of this output.
+                InputRedraw::Pointer(output) => kms.schedule_render(&output),
+                InputRedraw::ClientCommit => {}
+            }
+        }
+    }
+
+    fn dispatch_input_event<B: InputBackend>(
+        &mut self,
+        event: InputEvent<B>,
+        backend_id: InputBackendId,
+        redraw: &mut InputRedraw,
+    ) where
+        B::Device: 'static,
     {
         // An input device going away is not user activity, e.g. a wireless keyboard
         // dropping its link when it sleeps, so it must not power displays back on.
@@ -309,6 +369,7 @@ impl State {
                         return;
                     }
 
+                    let mut forwarded = false;
                     if let Some((action, pattern)) = keyboard
                         .input(
                             self,
@@ -317,7 +378,7 @@ impl State {
                             serial,
                             time,
                             |data, modifiers, handle| {
-                                data.process_keyboard_filter(
+                                let result = data.process_keyboard_filter(
                                     &backend_id,
                                     &seat,
                                     modifiers,
@@ -327,7 +388,12 @@ impl State {
                                     keycode,
                                     state,
                                     previous_modifiers,
-                                )
+                                );
+                                forwarded = matches!(result, FilterResult::Forward)
+                                    && previous_modifiers == *modifiers
+                                    && !keyboard.is_grabbed()
+                                    && !seat.get_pointer().is_some_and(|p| p.is_grabbed());
+                                result
                             },
                         )
                         .flatten()
@@ -375,6 +441,12 @@ impl State {
                         // Still refresh: this is how entering fullscreen by
                         // keyboard arms the fullscreen timeout.
                         crate::backend::render::cursor::refresh_idle_timer(self, &seat);
+                    }
+
+                    // Cursor hiding schedules its own redraw on a visibility change.
+                    // Ordinary client typing will damage the output on surface commit.
+                    if forwarded && self.common.shell.read().input_redraw_is_local() {
+                        *redraw = InputRedraw::ClientCommit;
                     }
                 }
             }
@@ -493,7 +565,8 @@ impl State {
                     position.x = position.x.clamp(output_geometry_loc.x, max_x);
                     position.y = position.y.clamp(output_geometry_loc.y, max_y);
 
-                    if ptr.is_grabbed() {
+                    let grabbed = ptr.is_grabbed();
+                    if grabbed {
                         if seat
                             .user_data()
                             .get::<ResizeGrabMarker>()
@@ -688,6 +761,13 @@ impl State {
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();
+                    let local_motion = !grabbed
+                        && !pointer_confined
+                        && output == current_output
+                        && !self.common.config.cosmic_conf.focus_follows_cursor
+                        && matches!((&under, &new_under),
+                            (Some((PointerFocusTarget::WlSurface { surface: a, .. }, _)),
+                             Some((PointerFocusTarget::WlSurface { surface: b, .. }, _))) if a == b);
                     // Send wl_pointer.motion before relative_motion so Xwayland leaves
                     // the master pointer in relative valuator mode at the end of the frame.
                     ptr.motion(
@@ -752,6 +832,24 @@ impl State {
                         &seat,
                         position,
                     );
+                    if local_motion
+                        && shell.workspaces.sets.len() > 1
+                        && shell.input_redraw_is_local()
+                        && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
+                        && let Some(radius) = crate::backend::render::cursor::motion_radius(&seat)
+                        && shell.outputs().filter(|o| **o != output).all(|o| {
+                            // Allow for rounding to physical pixels and back.
+                            let scale = o.current_scale().fractional_scale();
+                            cursor_clear_of_output(
+                                o.geometry(),
+                                original_position,
+                                position,
+                                radius + 2.0 + 2.0 / scale,
+                            )
+                        })
+                    {
+                        *redraw = InputRedraw::Pointer(output);
+                    }
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {

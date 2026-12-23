@@ -2571,6 +2571,14 @@ impl Shell {
         }
     }
 
+    pub(crate) fn input_redraw_is_local(&self) -> bool {
+        !cfg!(feature = "debug")
+            && self.session_lock.is_none()
+            && self.zoom_state.is_none()
+            && matches!(self.overview_mode, OverviewMode::None)
+            && matches!(self.resize_mode, ResizeMode::None)
+    }
+
     pub fn overview_mode(&self) -> (OverviewMode, Option<SwapIndicator>) {
         if let OverviewMode::Started(trigger, timestamp) = &self.overview_mode
             && Instant::now().duration_since(*timestamp) > ANIMATION_DURATION

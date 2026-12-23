@@ -80,6 +80,7 @@ enum CursorKind {
 #[derive(Debug, Clone)]
 pub struct Cursor {
     kind: CursorKind,
+    motion_radius: Option<u32>,
     size: u32,
 }
 
@@ -88,6 +89,15 @@ impl Cursor {
         // Prefer a scalable SVG cursor when the theme provides one.
         if let Some(frames) = load_svg_icon(theme, shape) {
             return Cursor {
+                // Rasterization caps both dimensions at four nominal sizes.
+                // Only use this bound if the hotspot is inside the SVG canvas.
+                motion_radius: frames
+                    .iter()
+                    .all(|f| {
+                        (0.0..=f.tree.size().width()).contains(&f.hotspot_x)
+                            && (0.0..=f.tree.size().height()).contains(&f.hotspot_y)
+                    })
+                    .then_some(size.saturating_mul(4)),
                 kind: CursorKind::Svg(frames),
                 size,
             };
@@ -110,6 +120,11 @@ impl Cursor {
             });
 
         Cursor {
+            // Bound every frame and scale, including off-center hotspots.
+            motion_radius: icons
+                .iter()
+                .map(|i| i.width.max(i.height).max(i.xhot).max(i.yhot))
+                .max(),
             kind: CursorKind::Xcursor(icons),
             size,
         }
@@ -756,6 +771,19 @@ fn raster_size(needed: u32, base: u32) -> u32 {
         rung *= 2;
     }
     rung
+}
+
+/// Conservative logical extent on any output. Unknown and client-drawn
+/// cursors keep the full redraw path. Never load a theme on the input thread.
+pub(crate) fn motion_radius(seat: &Seat<State>) -> Option<f64> {
+    let CursorImageStatus::Named(icon) = seat.cursor_image_status() else {
+        return None;
+    };
+    let cursor = seat.user_data().get::<CursorState>()?.lock().unwrap();
+    if cursor.is_magnifying() || cursor.current_cursor.is_some() {
+        return None;
+    }
+    cursor.cursors.get(&icon)?.motion_radius.map(f64::from)
 }
 
 #[profiling::function]

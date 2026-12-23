@@ -24,7 +24,7 @@ use smithay::{
         input::InputTime,
         renderer::{
             ImportAll, Renderer, buffer_has_alpha,
-            element::{Kind, RenderElementStates, surface::KindEvaluation},
+            element::{Kind, surface::KindEvaluation},
             utils::RendererSurfaceStateUserData,
         },
     },
@@ -69,7 +69,7 @@ use smithay::{
 use tracing::trace;
 
 use crate::{
-    state::{State, SurfaceDmabufFeedback},
+    state::State,
     utils::prelude::*,
     wayland::handlers::{
         compositor::FRAME_TIME_FILTER,
@@ -825,32 +825,6 @@ impl CosmicSurface {
     {
         self.0
             .send_frame(output, time, throttle, primary_scan_out_output);
-    }
-
-    pub fn send_dmabuf_feedback<F1>(
-        &self,
-        output: &Output,
-        feedback: &SurfaceDmabufFeedback,
-        _render_element_states: &RenderElementStates,
-        primary_scan_out_output: F1,
-    ) where
-        F1: FnMut(&WlSurface, &SurfaceData) -> Option<Output> + Copy,
-    {
-        let is_fullscreen = self.is_fullscreen(false);
-
-        self.0
-            .send_dmabuf_feedback(output, primary_scan_out_output, |_, data| {
-                if is_fullscreen {
-                    &feedback.primary_scanout_feedback
-                } else if frame_time_filter_fn(data) == Kind::ScanoutCandidate {
-                    feedback
-                        .overlay_scanout_feedback
-                        .as_ref()
-                        .unwrap_or(&feedback.render_feedback)
-                } else {
-                    &feedback.render_feedback
-                }
-            })
     }
 
     pub fn take_presentation_feedback<F1, F2>(

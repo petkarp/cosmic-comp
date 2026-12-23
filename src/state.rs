@@ -59,9 +59,8 @@ use smithay::{
     desktop::{
         PopupManager, layer_map_for_output,
         utils::{
-            send_dmabuf_feedback_surface_tree, send_frames_surface_tree,
-            surface_primary_scanout_output, update_surface_primary_scanout_output,
-            with_surfaces_surface_tree,
+            send_frames_surface_tree, surface_primary_scanout_output,
+            update_surface_primary_scanout_output, with_surfaces_surface_tree,
         },
     },
     input::{SeatState, pointer::CursorImageStatus},
@@ -82,7 +81,7 @@ use smithay::{
         background_effect::BackgroundEffectState,
         compositor::{CompositorClientState, CompositorState, SurfaceData},
         cursor_shape::CursorShapeManagerState,
-        dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
+        dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState, SurfaceDmabufFeedbackState},
         fixes::FixesState,
         fractional_scale::{FractionalScaleManagerState, with_fractional_scale},
         idle_inhibit::IdleInhibitManagerState,
@@ -1028,307 +1027,184 @@ fn primary_scanout_output_compare<'a>(
     default_primary_scanout_output_compare(current_output, current_state, next_output, next_state)
 }
 
+// Keep the root's feedback policy for its entire tree, including popups.
+#[derive(Clone, Copy)]
+enum FeedbackKind {
+    Lock,
+    Overlay,
+    Window { fullscreen: bool },
+}
+
+struct OutputUpdate<'a> {
+    output: &'a Output,
+    states: &'a RenderElementStates,
+}
+
+impl OutputUpdate<'_> {
+    fn processor<'a>(
+        &'a self,
+        namespace: Option<usize>,
+        feedback: Option<(&'a SurfaceDmabufFeedback, FeedbackKind)>,
+    ) -> impl FnMut(&WlSurface, &SurfaceData) + 'a {
+        move |surface, data| {
+            let Some(primary) = update_surface_primary_scanout_output(
+                surface,
+                self.output,
+                data,
+                namespace,
+                self.states,
+                primary_scanout_output_compare,
+            ) else {
+                return;
+            };
+            with_fractional_scale(data, |fraction_scale| {
+                // Clamp for Chromium, see the fractional scale workaround.
+                fraction_scale
+                    .set_preferred_scale(primary.current_scale().fractional_scale().max(1.0));
+            });
+
+            // Smithay's feedback walker would read back the same primary output
+            // under a second lock. Use the result of this surface's update.
+            if &primary != self.output {
+                return;
+            }
+            let Some((feedback, kind)) = feedback else {
+                return;
+            };
+            let Some(target) = SurfaceDmabufFeedbackState::from_states(data) else {
+                return;
+            };
+            let render = &feedback.render_feedback;
+            let overlay = feedback.overlay_scanout_feedback.as_ref().unwrap_or(render);
+            let scanout = &feedback.primary_scanout_feedback;
+            let selected = match kind {
+                FeedbackKind::Lock => select_dmabuf_feedback(surface, self.states, render, scanout),
+                FeedbackKind::Overlay => {
+                    select_dmabuf_feedback(surface, self.states, render, overlay)
+                }
+                FeedbackKind::Window { fullscreen: true } => scanout,
+                FeedbackKind::Window { fullscreen: false } => {
+                    if crate::wayland::handlers::compositor::frame_time_filter_fn(data)
+                        == smithay::backend::renderer::element::Kind::ScanoutCandidate
+                    {
+                        overlay
+                    } else {
+                        render
+                    }
+                }
+            };
+            target.set_feedback(selected);
+        }
+    }
+}
+
 impl Common {
-    #[profiling::function]
-    pub fn update_primary_output(
-        &self,
-        output: &Output,
-        render_element_states: &RenderElementStates,
-    ) {
-        // NOTE: Keep in sync with surface iteration in `render_input_order_internal`
-
-        let shell = self.shell.read();
-        let processor = |namespace: Option<usize>| {
-            move |surface: &WlSurface, states: &SurfaceData| {
-                let primary_scanout_output = update_surface_primary_scanout_output(
-                    surface,
-                    output,
-                    states,
-                    namespace,
-                    render_element_states,
-                    primary_scanout_output_compare,
-                );
-                if let Some(output) = primary_scanout_output {
-                    with_fractional_scale(states, |fraction_scale| {
-                        // The 1.0 clamp is a workaround for Chromium
-                        // TODO: remove if Chromium ever gets fixed
-                        fraction_scale.set_preferred_scale(
-                            output.current_scale().fractional_scale().max(1.0),
-                        );
-                    });
-                }
-            }
-        };
-
-        // lock surface
-        if let Some(session_lock) = shell.session_lock.as_ref()
-            && let Some(lock_surface) = session_lock.surfaces.get(output)
-        {
-            with_surfaces_surface_tree(lock_surface.wl_surface(), processor(None))
-        }
-
-        for seat in shell
-            .seats
-            .iter()
-            .filter(|seat| &seat.active_output() == output)
-        {
-            let cursor_status = seat.cursor_image_status();
-
-            // cursor ...
-            if let CursorImageStatus::Surface(wl_surface) = cursor_status {
-                with_surfaces_surface_tree(&wl_surface, processor(None));
-            }
-
-            // grabs
-            if let Some(move_grab) = seat.user_data().get::<SeatMoveGrabState>()
-                && let Some(grab_state) = move_grab.lock().unwrap().as_ref()
-            {
-                for (window, _) in grab_state.element().windows() {
-                    window.with_surfaces(processor(None));
-                }
-            }
-
-            if let Some(icon) = get_dnd_icon(seat) {
-                with_surfaces_surface_tree(&icon.surface, processor(None));
-            }
-        }
-
-        // sticky window
-        for set in shell.workspaces.sets.values() {
-            set.sticky_layer.mapped().for_each(|mapped| {
-                for (window, _) in mapped.windows() {
-                    window.with_surfaces(processor(None));
-                }
-            });
-        }
-
-        // normal windows
-        for space in shell.workspaces.spaces() {
-            if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(processor(None));
-            }
-            space.mapped().for_each(|mapped| {
-                for (window, _) in mapped.windows() {
-                    window.with_surfaces(processor(None));
-                }
-            });
-            space.minimized_windows.iter().for_each(|m| {
-                for window in m.windows() {
-                    window.with_surfaces(processor(None));
-                }
-            })
-        }
-
-        // OR windows
-        shell.override_redirect_windows.iter().for_each(|or| {
-            if let Some(wl_surface) = or.wl_surface() {
-                with_surfaces_surface_tree(&wl_surface, processor(None));
-            }
-        });
-
-        // layer surfaces
-        for o in shell.outputs() {
-            let namespace = shell.workspaces.active_num(o).1;
-            let map = smithay::desktop::layer_map_for_output(o);
-            for layer_surface in map.layers() {
-                layer_surface.with_surfaces(processor(Some(namespace)));
-            }
-        }
+    pub fn update_primary_output(&self, output: &Output, states: &RenderElementStates) {
+        self.update_output_surfaces(output, states, None);
     }
 
     #[profiling::function]
-    pub fn send_dmabuf_feedback(
+    pub(crate) fn update_output_surfaces(
         &self,
         output: &Output,
-        render_element_states: &RenderElementStates,
-        dmabuf_feedback: impl FnMut(DrmNode) -> Option<SurfaceDmabufFeedback>,
+        states: &RenderElementStates,
+        lookup: Option<&mut dyn FnMut(DrmNode) -> Option<SurfaceDmabufFeedback>>,
     ) {
-        // NOTE: Keep in sync with surface iteration in `render_input_order_internal`
-
-        let mut cache = FeedbackCache {
-            display: &self.display_handle,
-            lookup: dmabuf_feedback,
-            last: None,
-        };
+        // Keep in sync with render_input_order_internal. All trees need primary
+        // output updates even when no longer visible on this output.
         let shell = self.shell.read();
-
-        if let Some(session_lock) = shell.session_lock.as_ref()
-            && let Some(lock_surface) = session_lock.surfaces.get(output)
-            && let Some(feedback) = cache.for_surface(lock_surface.wl_surface())
-        {
-            send_dmabuf_feedback_surface_tree(
-                lock_surface.wl_surface(),
-                output,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    select_dmabuf_feedback(
-                        surface,
-                        render_element_states,
-                        &feedback.render_feedback,
-                        &feedback.primary_scanout_feedback,
-                    )
-                },
-            )
-        }
-
-        for seat in shell
-            .seats
-            .iter()
-            .filter(|seat| &seat.active_output() == output)
-        {
-            let cursor_status = seat.cursor_image_status();
-
-            if let CursorImageStatus::Surface(wl_surface) = cursor_status
-                && let Some(feedback) = cache.for_surface(&wl_surface)
-            {
-                send_dmabuf_feedback_surface_tree(
-                    &wl_surface,
-                    output,
-                    surface_primary_scanout_output,
-                    |surface, _| {
-                        select_dmabuf_feedback(
-                            surface,
-                            render_element_states,
-                            &feedback.render_feedback,
-                            feedback
-                                .overlay_scanout_feedback
-                                .as_ref()
-                                .unwrap_or(&feedback.render_feedback),
-                        )
-                    },
-                );
-            }
-
-            if let Some(icon) = get_dnd_icon(seat)
-                && let Some(feedback) = cache.for_surface(&icon.surface)
-            {
-                send_dmabuf_feedback_surface_tree(
-                    &icon.surface,
-                    output,
-                    surface_primary_scanout_output,
-                    |surface, _| {
-                        select_dmabuf_feedback(
-                            surface,
-                            render_element_states,
-                            &feedback.render_feedback,
-                            feedback
-                                .overlay_scanout_feedback
-                                .as_ref()
-                                .unwrap_or(&feedback.render_feedback),
-                        )
-                    },
-                );
-            }
-
-            if let Some(move_grab) = seat.user_data().get::<SeatMoveGrabState>()
-                && let Some(grab_state) = move_grab.lock().unwrap().as_ref()
-            {
-                for (window, _) in grab_state.element().windows() {
-                    if let Some(wl_surface) = window.wl_surface()
-                        && let Some(feedback) = cache.for_surface(&wl_surface)
-                    {
-                        window.send_dmabuf_feedback(
-                            output,
-                            feedback,
-                            render_element_states,
-                            surface_primary_scanout_output,
-                        );
-                    }
-                }
-            }
-        }
-
-        shell
-            .workspaces
-            .sets
-            .get(output)
-            .unwrap()
-            .sticky_layer
-            .mapped()
-            .for_each(|mapped| {
-                for (window, _) in mapped.windows() {
-                    if let Some(wl_surface) = window.wl_surface()
-                        && let Some(feedback) = cache.for_surface(&wl_surface)
-                    {
-                        window.send_dmabuf_feedback(
-                            output,
-                            feedback,
-                            render_element_states,
-                            surface_primary_scanout_output,
-                        );
-                    }
-                }
-            });
-
-        if let Some(active) = shell.active_space(output) {
-            if let Some(fs) = active.get_fullscreen(shell.seats.last_active())
-                && let Some(wl_surface) = fs.surface.wl_surface()
-                && let Some(feedback) = cache.for_surface(&wl_surface)
-            {
-                fs.surface.send_dmabuf_feedback(
-                    output,
-                    feedback,
-                    render_element_states,
-                    surface_primary_scanout_output,
-                );
-            }
-            active.mapped().for_each(|mapped| {
-                for (window, _) in mapped.windows() {
-                    if let Some(wl_surface) = window.wl_surface()
-                        && let Some(feedback) = cache.for_surface(&wl_surface)
-                    {
-                        window.send_dmabuf_feedback(
-                            output,
-                            feedback,
-                            render_element_states,
-                            surface_primary_scanout_output,
-                        );
-                    }
-                }
-            });
-        }
-
-        shell.override_redirect_windows.iter().for_each(|or| {
-            if let Some(wl_surface) = or.wl_surface()
-                && let Some(feedback) = cache.for_surface(&wl_surface)
-            {
-                send_dmabuf_feedback_surface_tree(
-                    &wl_surface,
-                    output,
-                    surface_primary_scanout_output,
-                    |surface, _| {
-                        select_dmabuf_feedback(
-                            surface,
-                            render_element_states,
-                            &feedback.render_feedback,
-                            feedback
-                                .overlay_scanout_feedback
-                                .as_ref()
-                                .unwrap_or(&feedback.render_feedback),
-                        )
-                    },
-                )
-            }
+        let update = OutputUpdate { output, states };
+        let mut cache = lookup.map(|lookup| FeedbackCache {
+            display: &self.display_handle,
+            lookup,
+            last: None,
         });
+        let mut tree = |surface: &WlSurface, kind| {
+            let feedback = cache
+                .as_mut()
+                .and_then(|c| c.for_surface(surface))
+                .map(|f| (f, kind));
+            with_surfaces_surface_tree(surface, update.processor(None, feedback));
+        };
+        if let Some(lock) = shell
+            .session_lock
+            .as_ref()
+            .and_then(|lock| lock.surfaces.get(output))
+        {
+            tree(lock.wl_surface(), FeedbackKind::Lock);
+        }
+        for seat in shell.seats.iter().filter(|s| &s.active_output() == output) {
+            if let CursorImageStatus::Surface(surface) = seat.cursor_image_status() {
+                tree(&surface, FeedbackKind::Overlay);
+            }
+            if let Some(icon) = get_dnd_icon(seat) {
+                tree(&icon.surface, FeedbackKind::Overlay);
+            }
+        }
+        for or in &shell.override_redirect_windows {
+            if let Some(surface) = or.wl_surface() {
+                tree(&surface, FeedbackKind::Overlay);
+            }
+        }
 
-        let map = smithay::desktop::layer_map_for_output(output);
-        for layer_surface in map.layers() {
-            if let Some(feedback) = cache.for_surface(layer_surface.wl_surface()) {
-                layer_surface.send_dmabuf_feedback(
-                    output,
-                    surface_primary_scanout_output,
-                    |surface, _| {
-                        select_dmabuf_feedback(
-                            surface,
-                            render_element_states,
-                            &feedback.render_feedback,
-                            feedback
-                                .overlay_scanout_feedback
-                                .as_ref()
-                                .unwrap_or(&feedback.render_feedback),
-                        )
-                    },
-                );
+        let mut window = |window: &CosmicSurface, eligible: bool| {
+            let feedback = cache
+                .as_mut()
+                .filter(|_| eligible)
+                .and_then(|c| c.for_surface(window.wl_surface()?.as_ref()))
+                .map(|f| {
+                    (
+                        f,
+                        FeedbackKind::Window {
+                            fullscreen: window.is_fullscreen(false),
+                        },
+                    )
+                });
+            window.with_surfaces(update.processor(None, feedback));
+        };
+        for seat in shell.seats.iter().filter(|s| &s.active_output() == output) {
+            if let Some(move_grab) = seat.user_data().get::<SeatMoveGrabState>()
+                && let Some(grab) = move_grab.lock().unwrap().as_ref()
+            {
+                for (w, _) in grab.element().windows() {
+                    window(&w, true);
+                }
+            }
+        }
+        for (o, set) in &shell.workspaces.sets {
+            for mapped in set.sticky_layer.mapped() {
+                for (w, _) in mapped.windows() {
+                    window(&w, o == output);
+                }
+            }
+        }
+        let active = shell.active_space(output);
+        for space in shell.workspaces.spaces() {
+            let eligible = active.is_some_and(|a| std::ptr::eq(a, space));
+            if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
+                window(&fs.surface, eligible);
+            }
+            for mapped in space.mapped() {
+                for (w, _) in mapped.windows() {
+                    window(&w, eligible);
+                }
+            }
+            for minimized in &space.minimized_windows {
+                for w in minimized.windows() {
+                    window(&w, false);
+                }
+            }
+        }
+        for o in shell.outputs() {
+            let namespace = shell.workspaces.active_num(o).1;
+            let map = smithay::desktop::layer_map_for_output(o);
+            for layer in map.layers() {
+                let feedback = cache
+                    .as_mut()
+                    .filter(|_| o == output)
+                    .and_then(|c| c.for_surface(layer.wl_surface()))
+                    .map(|f| (f, FeedbackKind::Overlay));
+                layer.with_surfaces(update.processor(Some(namespace), feedback));
             }
         }
     }

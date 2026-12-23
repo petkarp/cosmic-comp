@@ -306,7 +306,6 @@ impl Surface {
                     if output_clone.mirroring().is_some() {
                         return;
                     }
-                    state.common.update_primary_output(&output_clone, &states);
                     let kms = state.backend.kms();
                     let surface = &mut kms
                         .drm_devices
@@ -317,9 +316,10 @@ impl Surface {
                         .get_mut(&crtc)
                         .unwrap();
 
-                    state
-                        .common
-                        .send_dmabuf_feedback(&output_clone, &states, |source_node| {
+                    state.common.update_output_surfaces(
+                        &output_clone,
+                        &states,
+                        Some(&mut |source_node| {
                             if let Some(cached_feedback) = surface.feedback.get(&source_node) {
                                 Some(cached_feedback.clone())
                             } else {
@@ -344,7 +344,8 @@ impl Surface {
                                 surface.feedback.insert(source_node, feedback.clone());
                                 Some(feedback)
                             }
-                        });
+                        }),
+                    );
                 }
                 Event::Closed => {}
             })
