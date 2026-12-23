@@ -26,7 +26,7 @@ fn main() {
             .split(',')
             .map(|s| s.parse().unwrap())
             .collect();
-        assert_eq!(v.len(), 16);
+        assert!(v.len() >= 16);
         let now = ns(v[1]);
         let presented = ns(v[11]);
         if v[13] == 0 || v[15] != dropped {

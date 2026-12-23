@@ -32,6 +32,20 @@ use crate::{
     wayland::handlers::background_effect::ComputedBlurRegionCachedState,
 };
 
+// Scoped to a single render_frame on the KMS output thread. No clock
+// reads or allocations when the optional timing trace is disabled.
+thread_local! {
+    static BLUR_STATS: Cell<Option<(u32, u64)>> = const { Cell::new(None) };
+}
+
+pub(crate) fn begin_blur_stats() {
+    BLUR_STATS.set(Some((0, 0)));
+}
+
+pub(crate) fn end_blur_stats() -> (u32, u64) {
+    BLUR_STATS.take().unwrap_or_default()
+}
+
 pub static BLUR_DOWNSAMPLE_SHADER: &str = include_str!("../shaders/blur_downsample.frag");
 pub static BLUR_UPSAMPLE_SHADER: &str = include_str!("../shaders/blur_upsample.frag");
 
@@ -43,6 +57,30 @@ struct BlurParameters {
     passes: usize,
     offset: f64,
     extended_radius: i32,
+}
+
+// Keep the full-resolution pipeline as the default and for weak blur.
+// The linear capture and final composite replace the outer pair of passes.
+static HALF_RES_BLUR: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("COSMIC_HALF_RES_BLUR").is_some_and(|v| v == "1"));
+
+fn blur_plan(
+    src: Size<f64, Buffer>,
+    mut params: BlurParameters,
+    half_res: bool,
+) -> (Size<f64, Buffer>, BlurParameters) {
+    if !half_res || params.passes < 3 {
+        return (src, params);
+    }
+    let full = src.to_i32_round();
+    let half = full.downscale(2);
+    if half.w < 1 << (params.passes - 1) || half.h < 1 << (params.passes - 1) {
+        return (src, params);
+    }
+    // Each remaining level now starts at the same physical resolution as
+    // the next level of the original pyramid. Keep its texel offset intact.
+    params.passes -= 1;
+    (half.to_f64(), params)
 }
 
 static BLUR_PARAMS: LazyLock<Vec<BlurParameters>> = LazyLock::new(|| {
@@ -118,9 +156,35 @@ impl BlurShaders {
 
 type BlurTexture<T> = Mutex<Option<T>>;
 
-// Intermediate passes overwrite this texture. Keep only the last size per
-// rendering thread and EGL share group, separate from the cached blur result.
-struct BlurScratch(Cell<Option<GlesTexture>>);
+// Keep the most recent scratch texture and one smaller spare per rendering
+// thread and EGL share group. The spare costs at most 16 MiB of RGBA pixels.
+// Scratch contents are overwritten, never used as a cached blur result.
+#[derive(Default)]
+struct BlurScratch(Cell<[Option<GlesTexture>; 2]>);
+
+fn scratch_slot<T>(slots: &mut [Option<T>; 2], matches: impl Fn(&T) -> bool) -> Option<T> {
+    slots
+        .iter_mut()
+        .find(|slot| slot.as_ref().is_some_and(&matches))?
+        .take()
+}
+
+impl BlurScratch {
+    fn take(&self, size: Size<i32, Buffer>) -> Option<GlesTexture> {
+        let mut slots = self.0.take();
+        let texture = scratch_slot(&mut slots, |tex| tex.size() == size);
+        self.0.set(slots);
+        texture
+    }
+
+    fn put(&self, texture: GlesTexture) {
+        let spare = self.0.take().into_iter().flatten().find(|tex| {
+            let size = tex.size();
+            size != texture.size() && i64::from(size.w) * i64::from(size.h) <= 4 * 1024 * 1024
+        });
+        self.0.set([Some(texture), spare]);
+    }
+}
 
 #[derive(Debug)]
 pub struct BlurState {
@@ -273,7 +337,13 @@ impl BlurElement {
 
         let renderer_id = renderer.glow_renderer().context_id();
         let src = geometry.size.to_buffer(output_scale, Transform::Normal);
-        let params = &BLUR_PARAMS[strength.min(MAX_STEPS - 1)];
+        // Change only texture coordinates. Geometry, the capture margin,
+        // clipping and the logical damage region stay in output space.
+        let (src, params) = blur_plan(
+            src,
+            BLUR_PARAMS[strength.min(MAX_STEPS - 1)],
+            *HALF_RES_BLUR,
+        );
 
         let dirty = !(state
             .renderer_id
@@ -381,6 +451,9 @@ where
         dst: Rectangle<i32, Physical>,
         cache: &UserDataMap,
     ) -> Result<(), <R>::Error> {
+        let started = (BLUR_STATS.get().is_some()
+            || tracing::enabled!(target: "cosmic_blur", tracing::Level::TRACE))
+        .then(std::time::Instant::now);
         let transform = frame.transformation();
         let tex_size = self.src.to_i32_round();
         let glow_frame = <R as AsGlowRenderer>::glow_frame_mut(frame);
@@ -417,8 +490,8 @@ where
             .egl_context()
             .user_data()
             .get::<BlurScratch>()
-            .and_then(|scratch| scratch.0.take());
-        let mut off_texture = match scratch.filter(|tex| tex.size() == tex_size) {
+            .and_then(|scratch| scratch.take(tex_size));
+        let mut off_texture = match scratch {
             Some(tex) => tex,
             None => renderer
                 .as_mut()
@@ -441,12 +514,15 @@ where
         )
         .map_err(R::from_gles_error)?;
         let data = gles_frame.egl_context().user_data();
-        if let Some(scratch) = data.get::<BlurScratch>() {
-            scratch.0.set(Some(off_texture));
-        } else {
-            data.insert_if_missing(|| BlurScratch(Cell::new(Some(off_texture))));
-        }
+        data.get_or_insert(BlurScratch::default).put(off_texture);
 
+        if let Some(started) = started {
+            let elapsed_ns = started.elapsed().as_nanos() as u64;
+            if let Some((count, ns)) = BLUR_STATS.get() {
+                BLUR_STATS.set(Some((count + 1, ns + elapsed_ns)));
+            }
+            trace!(target: "cosmic_blur", width = tex_size.w, height = tex_size.h, passes = self.passes, elapsed_ns, "capture");
+        }
         Ok(())
     }
 
@@ -500,6 +576,19 @@ where
     }
 }
 
+fn full_blit(
+    transform: Transform,
+    source: Rectangle<i32, Physical>,
+    framebuffer: Size<i32, Physical>,
+    destination: Rectangle<i32, Physical>,
+    texture: Size<i32, Physical>,
+) -> bool {
+    transform == Transform::Normal
+        && !source.is_empty()
+        && Rectangle::from_size(framebuffer).contains_rect(source)
+        && destination == Rectangle::from_size(texture)
+}
+
 fn blit_from_active_fb(
     frame: &mut GlesFrame<'_, '_>,
     src: Rectangle<f64, Buffer>,
@@ -513,6 +602,16 @@ fn blit_from_active_fb(
 
     let mut renderer = frame.renderer();
     let mut fb = renderer.as_mut().bind(to_texture)?;
+    let destination = src
+        .to_logical(1., Transform::Normal, &Size::default())
+        .to_physical(1.)
+        .to_i32_round();
+    // A clipped source leaves some destination pixels untouched. Keep the
+    // transparent clear for those edges and for transformed captures.
+    if full_blit(transform, dst, fb_size, destination, tex_size_phys) {
+        std::mem::drop(renderer);
+        return frame.blit_to(&mut fb, dst, destination, TextureFilter::Linear);
+    }
     let sync = {
         let mut subframe = renderer
             .as_mut()
@@ -562,9 +661,7 @@ fn blit_from_active_fb(
             &mut frame,
             &tmp_texture,
             Rectangle::from_size(dst_buffer.size.to_f64()),
-            src.to_logical(1., Transform::Normal, &Size::default())
-                .to_physical(1.)
-                .to_i32_round(),
+            destination,
             &[Rectangle::from_size(dst.size)],
             &[Rectangle::from_size(dst.size)],
             transform.invert(),
@@ -575,14 +672,7 @@ fn blit_from_active_fb(
     } else {
         std::mem::drop(renderer);
         frame.wait(&sync)?;
-        frame.blit_to(
-            &mut fb,
-            dst,
-            src.to_logical(1., Transform::Normal, &Size::default())
-                .to_physical(1.)
-                .to_i32_round(),
-            TextureFilter::Linear,
-        )
+        frame.blit_to(&mut fb, dst, destination, TextureFilter::Linear)
     }
 }
 
@@ -617,6 +707,9 @@ fn render_blur(
     offset: f64,
     passes: usize,
 ) -> Result<(), GlesError> {
+    // Every pass uses this same GLES context. finish() still records Smithay's
+    // texture fences. The next pass samples the preceding write in command
+    // order, so it needs no additional EGL wait on the exported frame fence.
     for i in 0..passes {
         let tex_size = textures[0].size();
         let [src_tex, target_tex] = textures;
@@ -675,9 +768,8 @@ fn render_blur(
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
         })?;
-        let sync = frame.finish()?;
+        drop(frame.finish()?);
         std::mem::drop(fb);
-        renderer.wait(&sync)?;
 
         textures.swap(0, 1);
     }
@@ -740,9 +832,8 @@ fn render_blur(
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
         })?;
-        let sync = frame.finish()?;
+        drop(frame.finish()?);
         std::mem::drop(fb);
-        renderer.wait(&sync)?;
 
         textures.swap(0, 1);
     }
@@ -750,4 +841,79 @@ fn render_blur(
     // textures always end up the right way around with `self.texture` containing our final render,
     // since we render PASSES * 2 (downscale and upscale), so the number of swaps is always even.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_resolution_preserves_margin_and_smallest_level() {
+        for size in [(3840, 2160), (641, 481), (301, 300)] {
+            let full = Size::<i32, Buffer>::from(size);
+            for &params in BLUR_PARAMS.iter() {
+                assert_eq!(
+                    blur_plan(full.to_f64(), params, false),
+                    (full.to_f64(), params)
+                );
+                let (src, plan) = blur_plan(full.to_f64(), params, true);
+                if params.passes < 3 {
+                    assert_eq!((src, plan), (full.to_f64(), params));
+                } else {
+                    assert_eq!(plan.extended_radius, params.extended_radius);
+                    assert_eq!(plan.passes + 1, params.passes);
+                    assert_eq!(
+                        src.to_i32_round().downscale(1 << plan.passes),
+                        full.downscale(1 << params.passes)
+                    );
+                    assert_eq!(plan.offset, params.offset);
+                }
+            }
+        }
+        let tiny = Size::from((3.0, 2.0));
+        let params = BLUR_PARAMS[MAX_STEPS - 1];
+        assert_eq!(blur_plan(tiny, params, true), (tiny, params));
+    }
+
+    #[test]
+    fn clear_is_required_for_partial_or_transformed_blits() {
+        let screen = Size::from((100, 80));
+        let size = Size::from((32, 24));
+        let target = Rectangle::from_size(size);
+        let source = Rectangle::new((68, 56).into(), size);
+        assert!(full_blit(Transform::Normal, source, screen, target, size));
+        for origin in [(-1, 0), (0, -1), (69, 0), (0, 57)] {
+            assert!(!full_blit(
+                Transform::Normal,
+                Rectangle::new(origin.into(), size),
+                screen,
+                target,
+                size
+            ));
+        }
+        assert!(!full_blit(Transform::_90, source, screen, target, size));
+        assert!(!full_blit(
+            Transform::Normal,
+            source,
+            screen,
+            Rectangle::from_size((31, 24).into()),
+            size
+        ));
+        assert!(!full_blit(
+            Transform::Normal,
+            source,
+            screen,
+            Rectangle::new((1, 0).into(), size),
+            size
+        ));
+    }
+
+    #[test]
+    fn scratch_lookup_preserves_unrelated_sizes() {
+        let mut slots = [Some(1), Some(2)];
+        assert_eq!(scratch_slot(&mut slots, |n| *n == 3), None);
+        assert_eq!(scratch_slot(&mut slots, |n| *n == 2), Some(2));
+        assert_eq!(slots, [Some(1), None]);
+        assert_eq!(scratch_slot(&mut slots, |n| *n == 1), Some(1));
+    }
 }

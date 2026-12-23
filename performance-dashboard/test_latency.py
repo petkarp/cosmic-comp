@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
-from latency import effective_target, key, stage
+from latency import draw_summary, effective_target, key, stage
 
 
 class LatencyTests(unittest.TestCase):
@@ -19,6 +19,19 @@ class LatencyTests(unittest.TestCase):
                 self.assertEqual(stage(frame, deadline), label)
         frame['sync_start_ns'] = 0
         self.assertEqual(stage(frame, 75), 'feedback preparation')
+
+    def test_render_stage_and_damage_buckets(self):
+        frame = dict(scheduled_ns=1, planned_ns=2, start_ns=3, renderer_ns=4,
+                     elements_ns=5, capture_ns=6, render_ns=7, draw_ns=5000007,
+                     primary_changed=1, damage_pixels=1, blur_count=0)
+        self.assertEqual(stage(frame, 6), 'capture preparation')
+        self.assertEqual(stage(frame, 7), 'output setup and postprocessing')
+        self.assertEqual(stage(frame, 8), 'render_frame')
+        report = list(draw_summary([frame]))
+        self.assertEqual(len(report), 2)
+        self.assertIn('1–4096 px', report[0])
+        self.assertIn('1 over 4 ms', report[0])
+        self.assertIn('no blur', report[1])
 
     def test_stale_target_requires_contiguous_early_feedback(self):
         previous = dict(presented_ns=100, hw_clock=1, dropped=0)

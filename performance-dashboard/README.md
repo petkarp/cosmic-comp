@@ -101,3 +101,26 @@ For fixed refresh, an early callback can cause older builds to predict the
 timestamp of the preceding presentation. The analyzer counts these stale
 targets separately and compares against the following refresh when adjacent
 hardware records confirm the timestamp and no trace records were dropped.
+
+V11 also records capture preparation end, render_frame start, input element
+and pending capture counts, overlay count, primary damage, and blur captures.
+Damage pixels sum the newest primary plane rectangles reported by Smithay.
+Overlapping rectangles can count twice. The sum excludes overlay planes and
+does not measure GPU fragment count. Direct scanout, unknown damage and
+unchanged primary buffers share one group. Blur time covers successful
+framebuffer captures within render_frame and includes CPU submission and
+any blocking waits. It is already part of render time. The analyzer groups
+matched draws by damage and blur independently. A one-pixel client commit
+can coincide with other desktop updates.
+
+### Optional half-resolution blur
+
+Set `COSMIC_HALF_RES_BLUR=1` in the compositor's launch environment to test
+half-resolution capture for blur filters with at least three pass pairs.
+The compositor skips the outer downsample and upsample pair and retains
+the original capture margin. Fine patterns can look different near edges.
+Leave the variable unset to use full-resolution capture. Restart the
+compositor session to apply a change.
+
+To compare runs, enable `COSMIC_KMS_TRACE=1` in both sessions and compare
+frames with similar damage and the same blur count on the same display.

@@ -40,7 +40,13 @@ def stage(frame, deadline):
         return 'renderer acquisition'
     if frame['elements_ns'] >= deadline:
         return 'scene preparation'
+    if frame.get('capture_ns', 0) >= deadline:
+        return 'capture preparation'
+    if frame.get('render_ns', 0) >= deadline:
+        return 'output setup and postprocessing'
     if frame['draw_ns'] >= deadline:
+        if frame.get('render_ns'):
+            return 'render_frame'
         return 'draw and postprocessing'
     if frame['queue_ns'] >= deadline:
         if 0 < frame['sync_start_ns'] <= deadline:
@@ -49,6 +55,22 @@ def stage(frame, deadline):
     if frame['submitted_ns'] >= deadline:
         return 'queue_frame call'
     return 'queue_frame returned before refresh'
+
+
+def draw_summary(frames):
+    """Split matched v11 draws by primary damage and blur activity."""
+    for name, group in [
+        ('unchanged or unknown', [r for r in frames if not r['primary_changed']]),
+        ('1–4096 px', [r for r in frames if r['primary_changed'] and r['damage_pixels'] <= 4096]),
+        ('over 4096 px', [r for r in frames if r['damage_pixels'] > 4096]),
+        ('blur active', [r for r in frames if r['blur_count']]),
+        ('no blur', [r for r in frames if not r['blur_count']]),
+    ]:
+        if group:
+            times = sorted((r['draw_ns'] - r['render_ns']) / 1e6 for r in group)
+            yield (f'{name}: {len(times)} draws, median {median(times):.2f} ms, '
+                   f'p95 {times[int(.95 * len(times))]:.2f} ms, '
+                   f'{sum(t > 4 for t in times)} over 4 ms')
 
 
 def main():
@@ -67,6 +89,7 @@ def main():
                 frames[key(record)] = record, previous
             previous = record
     latencies, waits, queue = [], [], []
+    draws = []
     counts = Counter()
     missed = matched = after_target = stale = post = 0
     for prev, r in zip(probe, probe[1:]):
@@ -83,6 +106,8 @@ def main():
         if not frame:
             continue
         matched += 1
+        if frame.get('render_ns'):
+            draws.append(frame)
         post += frame['postprocess']
         if frame['sync_start_ns']:
             waits.append((frame['queue_ns'] - frame['sync_start_ns']) / 1e6)
@@ -103,6 +128,8 @@ def main():
               f'peak queue call {max(queue):.3f} ms')
         for label, count in counts.most_common():
             print(count, label)
+        for summary in draw_summary(draws):
+            print(summary)
 
 
 if __name__ == '__main__':

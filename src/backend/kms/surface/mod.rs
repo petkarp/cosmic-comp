@@ -6,6 +6,7 @@ use crate::{
         PostprocessShader, PostprocessState,
         element::{CosmicElement, DamageElement},
         init_shaders, output_elements,
+        wayland::blur_effect::{begin_blur_stats, end_blur_stats},
     },
     config::ScreenFilter,
     shell::Shell,
@@ -1212,6 +1213,12 @@ impl SurfaceThreadState {
             Default::default()
         };
 
+        if let Some(trace) = &mut self.trace {
+            trace.frame.capture_ns = latency::ns(self.clock.now());
+            trace.frame.capture_count = frames.len();
+            trace.frame.elements_count = elements.len();
+        }
+
         // actual rendering
         let source_output = self
             .mirroring
@@ -1408,6 +1415,10 @@ impl SurfaceThreadState {
             if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
                 warn!("Unable to set adaptive VRR state: {}", err);
             }
+            if let Some(trace) = &mut self.trace {
+                trace.frame.render_ns = latency::ns(self.clock.now());
+                begin_blur_stats();
+            }
             compositor.render_frame(
                 &mut renderer,
                 &elements,
@@ -1419,6 +1430,10 @@ impl SurfaceThreadState {
         } else {
             if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
                 warn!("Unable to set adaptive VRR state: {}", err);
+            }
+            if let Some(trace) = &mut self.trace {
+                trace.frame.render_ns = latency::ns(self.clock.now());
+                begin_blur_stats();
             }
             compositor.render_frame(
                 &mut renderer,
@@ -1432,6 +1447,14 @@ impl SurfaceThreadState {
         self.timings.draw_done(&self.clock);
         if let Some(trace) = &mut self.trace {
             trace.frame.draw = latency::ns(self.clock.now());
+            (trace.frame.blur_count, trace.frame.blur_ns) = end_blur_stats();
+            if let Ok(result) = &res {
+                trace.frame.overlays = result.overlay_elements.len();
+                trace.record_damage(match &result.primary_element {
+                    PrimaryPlaneElement::Swapchain(elem) => Some(&elem.damage),
+                    PrimaryPlaneElement::Element(_) => None,
+                });
+            }
         }
 
         match res {
