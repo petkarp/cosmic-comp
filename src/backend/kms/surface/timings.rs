@@ -310,17 +310,25 @@ impl Timings {
 
     // The timer takes a delay, but feedback and estimated vblank need an
     // absolute monotonic timestamp. Derive both from the same clock sample.
-    pub fn next_frame(&self, now: Duration) -> (Duration, Duration) {
+    pub fn next_frame(&mut self, now: Duration) -> (Duration, Duration) {
         let delay = self.presentation_delay(now);
         let target = if delay.is_zero() {
             Duration::ZERO
         } else {
             now + delay
         };
-        (target, self.render_delay(delay))
+        let mut wait = self.render_delay(delay);
+        let interval = self.refresh_interval();
+        // An early fixed-refresh callback can leave a whole period ahead.
+        // Allow fresh commits to join this frame, but keep most of the
+        // period available for draw spikes that the moving mean misses.
+        if !self.vrr && delay > interval {
+            wait = wait.min(interval / 4);
+        }
+        (target, wait)
     }
 
-    fn presentation_delay(&self, mut now: Duration) -> Duration {
+    fn presentation_delay(&mut self, mut now: Duration) -> Duration {
         let Some(refresh_interval_ns) = self.refresh_interval_ns else {
             return Duration::ZERO;
         };
@@ -334,7 +342,20 @@ impl Timings {
         let refresh_interval_ns = refresh_interval_ns.get();
 
         if now <= last_presentation_time {
-            // Got an early VBlank.
+            // A fixed-refresh event can arrive just before its timestamp. That
+            // refresh is already spoken for. Predict the following one using
+            // the original clock sample, so the absolute target stays correct.
+            let interval = Duration::from_nanos(refresh_interval_ns);
+            let lead = last_presentation_time - now;
+            if !self.vrr && lead < interval {
+                if !lead.is_zero()
+                    && let Some(stats) = &mut self.stats
+                {
+                    stats.early_predictions += 1;
+                }
+                return interval + lead;
+            }
+            // Preserve VRR and large clock discontinuity handling.
             let orig_now = now;
             now += Duration::from_nanos(refresh_interval_ns);
 
@@ -465,6 +486,7 @@ struct FrameStats {
     max_submit: Duration,
     max_start_lag: Duration,
     targets: u32,
+    early_predictions: u64,
     late: u32,
     submitted_after_target: u32,
 }
@@ -502,6 +524,7 @@ impl FrameStats {
                     max_start_to_submit_us = self.max_submit.as_micros() as u64,
                     max_start_lag_us = self.max_start_lag.as_micros() as u64,
                     predicted = self.targets,
+                    early_predictions = self.early_predictions,
                     late = self.late,
                     submitted_after_target = self.submitted_after_target,
                     "KMS frame stats"
@@ -650,6 +673,61 @@ mod tests {
         timings.vendor = Some(0x10de);
         timings.update_margin(ms(16), ms(20), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, ms(0));
+    }
+
+    #[test]
+    fn early_callback_caps_wait_without_delaying_slow_frames() {
+        let ms = Duration::from_millis;
+        for period in [4, 8, 16, 32] {
+            for cost in [1, period] {
+                let mut t = fixed_refresh();
+                t.set_refresh_interval(Some(ms(period)));
+                for i in 1..=5 {
+                    let end = ms(period * i);
+                    t.previous_frames.push_back(Frame {
+                        render_start: (end - ms(cost)).into(),
+                        render_duration_elements: Duration::ZERO,
+                        render_duration_draw: ms(cost),
+                        presentation_submitted: end.into(),
+                        presentation_presented: end.into(),
+                    });
+                }
+                let last = ms(period * 5);
+                let (target, wait) = t.next_frame(last - ms(1));
+                assert_eq!(target, last + ms(period));
+                assert_eq!(
+                    wait,
+                    (ms(period + 1).saturating_sub(ms(cost + 3))).min(ms(period) / 4)
+                );
+                // Ordinary commits retain the original moving-average policy.
+                assert_eq!(
+                    t.next_frame(last + ms(1)).1,
+                    ms(period - 1).saturating_sub(ms(cost + 3))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn early_fixed_refresh_targets_the_following_vblank() {
+        let ms = Duration::from_millis;
+        let mut t = fixed_refresh();
+        t.stats = Some(FrameStats::default());
+        t.previous_frames.push_back(Frame {
+            render_start: ms(95).into(),
+            render_duration_elements: Duration::ZERO,
+            render_duration_draw: ms(2),
+            presentation_submitted: ms(97).into(),
+            presentation_presented: ms(100).into(),
+        });
+        let (target, delay) = t.next_frame(ms(99));
+        assert_eq!((target, delay), (ms(116), ms(4)));
+        t.update_margin(target, ms(116), ms(110), Duration::ZERO);
+        assert!(t.extra_margin.is_zero());
+        assert_eq!(t.next_frame(ms(100)), (ms(116), ms(5)));
+        t.set_vrr(true);
+        assert_eq!(t.next_frame(ms(99)), (ms(100), ms(0)));
+        assert_eq!(t.stats.unwrap().early_predictions, 1);
     }
 
     #[test]
