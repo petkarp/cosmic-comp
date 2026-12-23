@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Replay a single fixed-refresh COSMIC_KMS_TRACE stream with recorded costs.
+#![allow(dead_code)]
+include!(env!("TIMINGS_RS"));
+
+fn main() {
+    use std::io::BufRead;
+    let interval: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
+    let ns = Duration::from_nanos;
+    let mut t = Timings {
+        refresh_interval_ns: Some(NonZeroU64::new(interval).unwrap()),
+        min_refresh_interval_ns: None,
+        vrr: false,
+        vendor: None,
+        stats: None,
+        extra_margin: Duration::ZERO,
+        pending_frame: None,
+        previous_frames: VecDeque::new(),
+    };
+    let (mut early, mut stale, mut tight, mut late) = (0, 0, 0, 0);
+    let mut last = Duration::ZERO;
+    let mut dropped = 0;
+    for line in std::io::stdin().lock().lines().skip(1) {
+        let v: Vec<u64> = line
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(v.len(), 16);
+        let now = ns(v[1]);
+        let presented = ns(v[11]);
+        if v[13] == 0 || v[15] != dropped {
+            t.previous_frames.clear();
+            t.extra_margin = Duration::ZERO;
+            dropped = v[15];
+            last = Duration::ZERO;
+            continue;
+        }
+        let (target, wait) = t.next_frame(now);
+        // Keep the observed dispatch lag and submission cost. No simulated
+        // change to subsequent event arrival or actual presentation times.
+        let submitted = now + wait + ns(v[9] - v[2]);
+        if now < last && last - now < ns(interval) {
+            early += 1;
+            let deadline = last + ns(interval);
+            stale += usize::from(target != deadline);
+            tight += usize::from(submitted + Duration::from_millis(1) > deadline);
+            late += usize::from(submitted > deadline);
+        }
+        t.update_margin(target, presented, submitted, ns(v[4] - v[2]));
+        t.previous_frames.push_back(Frame {
+            render_start: ns(v[4]).into(),
+            render_duration_elements: ns(v[5] - v[4]),
+            render_duration_draw: ns(v[6] - v[5]),
+            presentation_submitted: ns(v[9]).into(),
+            presentation_presented: presented.into(),
+        });
+        if t.previous_frames.len() > 5 {
+            t.previous_frames.pop_front();
+        }
+        last = presented;
+    }
+    assert!(early > 0);
+    println!("early={early} stale_targets={stale} under_1ms_slack={tight} submitted_late={late}");
+}

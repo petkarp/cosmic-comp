@@ -1,0 +1,103 @@
+# COSMIC Performance
+
+A local GTK 4 monitor for this ThinkPad's Intel Xe and COSMIC Wayland session.
+Launch **COSMIC Performance** from the app library or run
+`~/.local/bin/cosmic-performance`. Closing the window stops the probe and
+energy reader. There is no background service or telemetry upload.
+
+## Reading the dashboard
+
+- Each display tile measures presentation feedback for a nearly invisible
+  one-pixel Wayland surface. A late interval exceeds 1.5 refresh periods.
+  The worst interval and late count cover the most recent probe report.
+  This measures desktop pacing. It cannot measure a game's FPS or Meet's
+  transmitted FPS. Turn **Display probe** off when measuring idle power.
+  The probe forces redraws and can interfere with direct scanout.
+- Charts retain up to 60 samples at approximately one-second intervals.
+  CPU load covers all cores. The frequency is the fastest sampled core.
+  Package thermal events show the largest counter increase across CPUs in
+  the last sample, since package notifications can appear on multiple CPUs.
+- **Enable watts** requests local authentication via polkit. A fixed Python
+  reader opens the Intel package and PSys energy files read-only, drops
+  privileges, and sends one-second averages through a pipe. **Disable watts**
+  closes it. Missing or inactive counters display a dash. Platform power
+  overlaps package power and is an estimate, not wall power.
+- GPU and video engine estimates use differences in Intel Xe render and
+  codec cycles across visible clients belonging to your user, deduplicated
+  by DRM client. Clients are rediscovered every ten seconds. These values
+  can omit work from inaccessible clients and combine multiple engines.
+  Codec activity includes both encoding and decoding.
+- Camera input shows the negotiated format of the first active PipeWire
+  V4L2 source, checked about every five seconds. No camera frames or audio
+  are opened. Actual resolution sent to other callers may differ.
+
+## Install from source
+
+Run `./performance-dashboard/install.sh` from the repository root.
+Build dependencies include a C compiler, pkg-config, wayland-scanner,
+wayland-protocols and libwayland-client development files. The included
+wlr-layer-shell XML retains its original license. Runtime dependencies are
+Python 3 with PyGObject, GTK 4 and Cairo bindings, pw-dump for camera status
+and pkexec for optional energy readings. The install is per user and does
+not change compositor or power settings.
+
+Run `cd performance-dashboard && /usr/bin/python3 -m unittest` for the
+counter, camera and energy-reader tests.
+
+## Battery recording
+
+When the display probe is off, **Check FPS for 15 s** runs a short test,
+stops requesting frames and shows each display’s mean reported FPS. Use
+the switch for continuous monitoring. Switching off ends a check early.
+
+The display probe pauses on battery by default. You can manually enable it
+until reconnecting power, when the previous AC preference returns. On battery
+the dashboard discovers GPU clients every 30 seconds and checks camera
+metadata every 15 seconds. The charts still update once per second.
+
+**Record CSV** saves a private local file in
+`~/.local/state/cosmic-performance/` (or under `$XDG_STATE_HOME`).
+Hover over the summary for the path. **Stop recording** or close the window
+to finish. Battery discharge uses BAT0 directly and requires no authentication.
+Optional Intel readings appear in separate columns. The three power readings
+overlap and should never be summed.
+
+Battery joules integrate successive discharge power readings using elapsed
+time and the trapezoidal rule. The average covers valid discharge intervals
+only. Gaps over three seconds, unavailable readings and AC transitions are
+excluded. One Wh equals 3600 J. The remaining Wh column comes directly from
+the battery gauge, which can update in coarse steps.
+
+## Fixed-refresh latency diagnosis
+
+Run the compositor with `COSMIC_KMS_TRACE=1` for a diagnostic session.
+It creates private files named `cosmic-kms-PID-OUTPUT-TIME.csv` in
+`$XDG_RUNTIME_DIR`. The output thread sends timestamps to a bounded queue.
+Each writer stops after 36,000 presented frames. The dropped column counts
+samples the writer could not keep up with. No window names or inputs are saved.
+
+Build the probe and run it using the actual output name. For example, from
+the repository root on DP-5, with the continuous display probe turned off.
+
+```sh
+performance-dashboard/build.sh
+timeout 35 target/dashboard/probe --latency DP-5 > target/dashboard/dp5.csv
+python3 performance-dashboard/latency.py target/dashboard/dp5.csv
+```
+
+Append the matching trace file as a second argument to the Python command to
+join presentations by DRM sequence and monotonic presentation time. The probe
+varies the submission phase and idle interval for 192 updates after one warmup.
+It measures client commit to presentation. Physical input, application work
+before commit and panel response are outside its scope.
+
+The analysis distinguishes an update taking more than one refresh from a
+frame missing the compositor's predicted target. Stage counts show where the
+first available refresh fell in the CPU timeline. A completed queue call does
+not prove GPU work had finished. The explicit wait measures only the primary
+plane fence before queueing. Postprocessing waits are included in draw time.
+
+For fixed refresh, an early callback can cause older builds to predict the
+timestamp of the preceding presentation. The analyzer counts these stale
+targets separately and compares against the following refresh when adjacent
+hardware records confirm the timestamp and no trace records were dropped.

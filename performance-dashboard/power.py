@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run only this fixed reader under polkit, never the UI or a user-supplied path."""
+READER = r'''
+import os, pwd, select, time
+uid = int(os.environ['PKEXEC_UID'])
+gid = pwd.getpwuid(uid).pw_gid
+sensors = []
+for number, label in [(0, 'package-0'), (1, 'psys')]:
+    base = '/sys/class/powercap/intel-rapl:%d/' % number
+    try:
+        if open(base+'name').read().strip() != label:
+            continue
+        maximum = int(open(base+'max_energy_range_uj').read())
+        sensors.append((number, os.open(base+'energy_uj', os.O_RDONLY), maximum))
+    except OSError:
+        pass
+os.setgroups([])
+os.setgid(gid)
+os.setuid(uid)
+if not sensors:
+    raise SystemExit(1)
+last = {}
+# No input accepted. The dashboard owns the other end of the pipe.
+while not select.select([0], [], [], 0)[0]:
+    now = time.monotonic()
+    watts = ['-', '-']
+    for number, fd, maximum in sensors:
+        try:
+            energy = int(os.pread(fd, 64, 0))
+            if number in last:
+                before, start = last[number]
+                diff = (energy - before) % maximum
+                power = diff / 1e6 / (now - start)
+                if 0 < power < 500 and now-start < 4:
+                    watts[number] = '%.3f' % power
+            last[number] = (energy, now)
+        except (OSError, ValueError):
+            last.pop(number, None)
+    print(*watts, flush=True)
+    if select.select([0], [], [], 1)[0]:
+        break
+'''
