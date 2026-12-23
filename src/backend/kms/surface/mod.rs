@@ -98,6 +98,7 @@ use std::{
     time::Duration,
 };
 
+mod latency;
 mod timings;
 pub use self::timings::Timings;
 
@@ -140,6 +141,7 @@ pub struct SurfaceThreadState {
     state: QueueState,
     paused: bool,
     timings: Timings,
+    trace: Option<latency::Trace>,
     frame_callback_seq: usize,
     thread_sender: Sender<SurfaceCommand>,
 
@@ -587,6 +589,7 @@ fn surface_thread(
         state: QueueState::Idle,
         paused: false,
         timings: Timings::new(None, None, false, target_node),
+        trace: latency::Trace::new(&name),
         frame_callback_seq: 0,
         thread_sender,
 
@@ -933,6 +936,17 @@ impl SurfaceThreadState {
             self.last_sequence = Some(sequence);
 
             feedback.presented(clock, refresh, sequence as u64, flags);
+            if let Some(trace) = &mut self.trace
+                && !trace.present(
+                    sequence,
+                    estimated_presentation_time,
+                    clock.into(),
+                    now.into(),
+                    presentation_time.is_some(),
+                )
+            {
+                self.trace = None;
+            }
 
             self.timings
                 .presented(clock, &name, estimated_presentation_time);
@@ -1038,7 +1052,7 @@ impl SurfaceThreadState {
         let token = self
             .loop_handle
             .insert_source(timer, move |_time, _, state| {
-                if let Err(err) = state.redraw(estimated_presentation, planned_start) {
+                if let Err(err) = state.redraw(estimated_presentation, planned_start, now) {
                     let name = state.output.name();
                     warn!(?name, "Failed to submit rendering: {:?}", err);
                     state.queue_redraw(true);
@@ -1083,11 +1097,15 @@ impl SurfaceThreadState {
         &mut self,
         estimated_presentation: Duration,
         planned_start: Option<Duration>,
+        scheduled: Duration,
     ) -> Result<()> {
         let Some(compositor) = self.compositor.as_mut() else {
             return Ok(());
         };
 
+        if let Some(trace) = &mut self.trace {
+            trace.frame = latency::Sample::begin(scheduled, planned_start, self.clock.now().into());
+        }
         let render_node = render_node_for_output(
             self.mirroring.as_ref().unwrap_or(&self.output),
             self.primary_node
@@ -1112,6 +1130,9 @@ impl SurfaceThreadState {
         };
 
         self.timings.start_render(&self.clock, planned_start);
+        if let Some(trace) = &mut self.trace {
+            trace.frame.renderer = latency::ns(self.clock.now());
+        }
 
         let mut additional_frame_flags = FrameFlags::empty();
         let mut remove_frame_flags = FrameFlags::empty();
@@ -1178,6 +1199,9 @@ impl SurfaceThreadState {
         };
         self.timings.set_vrr(vrr);
         self.timings.elements_done(&self.clock);
+        if let Some(trace) = &mut self.trace {
+            trace.frame.elements = latency::ns(self.clock.now());
+        }
 
         // we can't use the elements after `compositor.render_frame`,
         // so let's collect everything we need for screencopy now
@@ -1202,6 +1226,9 @@ impl SurfaceThreadState {
         let mut pre_postprocess_data = PrePostprocessData::default();
 
         let res = if let Some(source_output) = source_output {
+            if let Some(trace) = &mut self.trace {
+                trace.frame.postprocess = true;
+            }
             let offscreen_output_config =
                 PostprocessOutputConfig::for_output_untransformed(source_output);
             let postprocess_state = match self.postprocess_textures.entry(self.target_node) {
@@ -1403,6 +1430,9 @@ impl SurfaceThreadState {
             )
         };
         self.timings.draw_done(&self.clock);
+        if let Some(trace) = &mut self.trace {
+            trace.frame.draw = latency::ns(self.clock.now());
+        }
 
         match res {
             Ok(frame_result) => {
@@ -1424,12 +1454,21 @@ impl SurfaceThreadState {
                 if frame_result.needs_sync()
                     && let PrimaryPlaneElement::Swapchain(elem) = &frame_result.primary_element
                 {
+                    if let Some(trace) = &mut self.trace {
+                        trace.frame.sync_start = latency::ns(self.clock.now());
+                    }
                     elem.sync.wait()?;
                 }
 
+                if let Some(trace) = &mut self.trace {
+                    trace.frame.queue = latency::ns(self.clock.now());
+                }
                 match compositor.queue_frame(feedback) {
                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
                         self.timings.submitted_for_presentation(&self.clock);
+                        if let Some(trace) = &mut self.trace {
+                            trace.frame.submitted = latency::ns(self.clock.now());
+                        }
 
                         // Update `state` after `queue_frame`, before any early return from errors
                         if x.is_ok() {
