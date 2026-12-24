@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Workspace Grid
+Name[fi]=Työtilaruudukko
+Comment=See all workspaces and drag windows between them
+Comment[fi]=Näytä kaikki työtilat ja siirrä ikkunoita niiden välillä
+Exec=cosmic-workspace-grid
+Icon=preferences-workspaces
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=Desktop;Window;Overview;Workspace;Grid;

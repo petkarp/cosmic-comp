@@ -1,0 +1,547 @@
+diff --git a/winit/src/platform_specific/wayland/event_loop/state.rs b/winit/src/platform_specific/wayland/event_loop/state.rs
+index 7b1f65c0..a806da45 100644
+--- a/winit/src/platform_specific/wayland/event_loop/state.rs
++++ b/winit/src/platform_specific/wayland/event_loop/state.rs
+@@ -1209,6 +1209,7 @@ impl SctkState {
+                             }
+                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
+                                 let l = self.layer_surfaces.remove(i);
++                                crate::subsurface_widget::release_layer(l.surface.wl_surface());
+                                 _ = self.kbd_leave_to_own_popup.remove(&l.surface.wl_surface().id());
+ 
+                                 if let Some(blurred) = self.blur_surfaces.remove(&l.id) {
+@@ -2163,6 +2164,8 @@ impl SctkState {
+         let mut common: Common =
+             LogicalSize::new(size.width as u32, size.height as u32).into();
+         let instance = SubsurfaceInstance {
++            clock: None,
++            origin: None,
+             wl_surface: wl_surface.clone(),
+             wl_subsurface: wl_subsurface.clone(),
+             wp_viewport: wp_viewport.clone(),
+diff --git a/winit/src/platform_specific/wayland/handlers/shell/layer.rs b/winit/src/platform_specific/wayland/handlers/shell/layer.rs
+index 5e6bad57..1770da86 100644
+--- a/winit/src/platform_specific/wayland/handlers/shell/layer.rs
++++ b/winit/src/platform_specific/wayland/handlers/shell/layer.rs
+@@ -27,6 +27,7 @@ impl LayerShellHandler for SctkState {
+             None => return,
+         };
+ 
++        crate::subsurface_widget::release_layer(layer.surface.wl_surface());
+         if let Some(id) = self.id_map.remove(&layer.surface.wl_surface().id()) {
+             if let Some(blurred) = self.blur_surfaces.remove(&id) {
+                 blurred.destroy();
+diff --git a/winit/src/platform_specific/wayland/mod.rs b/winit/src/platform_specific/wayland/mod.rs
+index 5b41e1c5..8c1a2325 100644
+--- a/winit/src/platform_specific/wayland/mod.rs
++++ b/winit/src/platform_specific/wayland/mod.rs
+@@ -23,7 +23,7 @@ use raw_window_handle::{HasRawDisplayHandle, RawWindowHandle};
+ use sctk_event::{PopupEventVariant, SctkEvent};
+ use std::sync::OnceLock;
+ use std::{collections::HashMap, sync::Arc};
+-use subsurface_widget::{SubsurfaceInstance, SubsurfaceState};
++use subsurface_widget::{SubsurfaceInstance, SurfaceGroup, SubsurfaceState};
+ use wayland_backend::client::ObjectId;
+ use wayland_client::{Connection, Proxy};
+ use winit::dpi::Size;
+@@ -102,7 +102,7 @@ pub(crate) struct WaylandSpecific {
+     modifiers: Modifiers,
+     surface_ids: HashMap<ObjectId, SurfaceIdWrapper>,
+     subsurface_state: Option<SubsurfaceState>,
+-    surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
++    surface_subsurfaces: HashMap<window::Id, SurfaceGroup>,
+     popup_toplevels: HashMap<ObjectId, window::Id>,
+ }
+ 
+diff --git a/winit/src/platform_specific/wayland/subsurface_widget.rs b/winit/src/platform_specific/wayland/subsurface_widget.rs
+index dbecc52d..4314662c 100644
+--- a/winit/src/platform_specific/wayland/subsurface_widget.rs
++++ b/winit/src/platform_specific/wayland/subsurface_widget.rs
+@@ -29,6 +29,7 @@ use cctk::sctk::{
+         Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+         protocol::{
+             wl_buffer::{self, WlBuffer},
++            wl_callback,
+             wl_compositor::WlCompositor,
+             wl_output,
+             wl_shm::{self, WlShm},
+@@ -454,6 +455,8 @@ impl SubsurfaceState {
+             wp_alpha_modifier_surface,
+             wl_buffer: None,
+             bounds: None,
++            clock: None,
++            origin: None,
+             wp_fractional_scale: None,
+             transform: wl_output::Transform::Normal,
+             z: 0,
+@@ -461,13 +464,23 @@ impl SubsurfaceState {
+         }
+     }
+ 
+-    // Update `subsurfaces` from `view_subsurfaces`
++    // One callback chain per parent. A normal UI update replaces the
++    // animation targets, including when a preview is dragged or removed.
+     pub(crate) fn update_subsurfaces(
+         &mut self,
+         parent: &WlSurface,
+-        subsurfaces: &mut Vec<SubsurfaceInstance>,
++        group: &mut SurfaceGroup,
+         view_subsurfaces: &[SubsurfaceInfo],
+     ) {
++        let mut state = group.0.lock().unwrap();
++        let GroupState {
++            subsurfaces,
++            motions,
++            pending,
++            chrome,
++            ..
++        } = &mut *state;
++        motions.clear();
+         // Subsurfaces aren't destroyed immediately to sync removal with parent
+         // surface commit. Since `destroy` is immediate.
+         //
+@@ -568,10 +581,66 @@ impl SubsurfaceState {
+                 surfaces.borrow_mut().append(&mut self.new_iced_subsurfaces);
+             })
+         };
+-        for (subsurface_data, subsurface) in
+-            view_subsurfaces.iter().zip(subsurfaces.iter_mut())
++        let now = Instant::now();
++        // Grid controls are all on the parent. Leave the live previews
++        // opaque and change only the parent multiplier on frame commits.
++        let flight = view_subsurfaces.iter().find_map(|info| info.motion.as_ref());
++        if flight.is_some() && chrome.surface.is_none() && !chrome.closed && parent.is_alive() {
++            if let Some(manager) = &self.wp_alpha_modifier {
++                _ = PARENTS.lock().unwrap().insert(parent.clone(), Arc::downgrade(&group.0));
++                chrome.surface = Some(manager.get_surface(parent, &self.qh, ()));
++            }
++        }
++        if let Some(m) = flight { _ = m.clock.get_or_init(|| now); }
++        chrome.sample(flight, now);
++        for (index, (info, surface)) in view_subsurfaces
++            .iter()
++            .zip(subsurfaces.iter_mut())
++            .enumerate()
+         {
+-            subsurface.attach_and_commit(subsurface_data, self);
++            let mut bounds = info.bounds;
++            if let Some(motion) = &info.motion {
++                let start = *motion.clock.get_or_init(|| now);
++                let elapsed = now.saturating_duration_since(start);
++                let same = surface.clock.as_ref().is_some_and(|c| Arc::ptr_eq(c, &motion.clock));
++                let target = if motion.returning && !motion.stationary { motion.from } else { info.bounds };
++                if !same {
++                    surface.origin = if motion.returning || surface.clock.is_some() {
++                        surface.bounds
++                    } else {
++                        None
++                    };
++                }
++                bounds = target;
++                if elapsed < motion.duration {
++                    let mut motion = motion.clone();
++                    motion.from = surface.origin.unwrap_or(if motion.returning {
++                        info.bounds
++                    } else {
++                        motion.from
++                    });
++                    bounds = if motion.stationary { target } else if same {
++                        surface.bounds.unwrap_or(target)
++                    } else {
++                        (motion.interpolate)(motion.from, target, elapsed)
++                    };
++                    motions.push((index, motion, target));
++                }
++            }
++            surface.clock = info.motion.as_ref().map(|m| m.clock.clone());
++            let fade = if info.motion.as_ref().is_some_and(|m| m.stationary) {
++                chrome.opacity
++            } else { 1.0 };
++            surface.attach_and_commit(info, bounds, self, fade);
++        }
++        if !motions.is_empty() && !*pending {
++            let child = &subsurfaces[motions[0].0].wl_surface;
++            _ = child.frame(&self.qh, Frame(Arc::downgrade(&group.0)));
++            child.commit();
++            *pending = true;
++            let period = motions[0].1.period;
++            state.deadline = Some(now + period);
++            Frame::watch(Arc::downgrade(&group.0), period);
+         }
+     }
+ 
+@@ -621,6 +690,221 @@ impl Drop for SubsurfaceState {
+     }
+ }
+ 
++use std::{
++    sync::OnceLock,
++    time::{Duration, Instant},
++};
++
++#[derive(Clone, Debug)]
++pub struct Motion {
++    pub stationary: bool,
++    pub period: Duration,
++    pub from: Rectangle,
++    pub returning: bool,
++    pub clock: Arc<OnceLock<Instant>>,
++    pub duration: Duration,
++    pub interpolate: fn(Rectangle, Rectangle, Duration) -> Rectangle,
++}
++
++#[derive(Default, Debug)]
++pub(crate) struct SurfaceGroup(Arc<Mutex<GroupState>>);
++
++// Layer teardown runs on the Wayland event thread before the UI drops
++// its SurfaceGroup. Destroy the modifier while its parent is still valid.
++static PARENTS: std::sync::LazyLock<Mutex<HashMap<WlSurface, Weak<Mutex<GroupState>>>>> =
++    std::sync::LazyLock::new(Default::default);
++
++pub(crate) fn release_layer(parent: &WlSurface) {
++    let group = PARENTS.lock().unwrap().remove(parent);
++    if let Some(group) = group.and_then(|weak| weak.upgrade()) {
++        let mut state = group.lock().unwrap();
++        state.motions.clear();
++        state.chrome.closed = true;
++        if let Some(surface) = state.chrome.surface.take() {
++            surface.destroy();
++        }
++    }
++}
++
++#[derive(Default, Debug)]
++struct ChromeFade {
++    closed: bool,
++    surface: Option<WpAlphaModifierSurfaceV1>,
++    clock: Option<Arc<OnceLock<Instant>>>,
++    origin: f32,
++    opacity: f32,
++}
++
++impl Drop for ChromeFade {
++    fn drop(&mut self) {
++        if let Some(surface) = self.surface.take() {
++            surface.destroy();
++        }
++    }
++}
++
++impl ChromeFade {
++    fn sample(&mut self, motion: Option<&Motion>, now: Instant) {
++        let Some(surface) = &self.surface else { return };
++        let opacity = if let Some(m) = motion {
++            if !self.clock.as_ref().is_some_and(|c| Arc::ptr_eq(c, &m.clock)) {
++                self.origin = self.opacity;
++                self.clock = Some(m.clock.clone());
++            }
++            let t = now.saturating_duration_since(*m.clock.get().unwrap()).as_secs_f32()
++                / m.duration.as_secs_f32();
++            // Hide fixed controls early on exit and reveal them as tiles settle.
++            let (phase, end) = if m.returning {
++                (t / 0.42, 0.0)
++            } else {
++                ((t - 0.50) / 0.50, 1.0)
++            };
++            let u = phase.clamp(0.0, 1.0);
++            self.origin + (end - self.origin) * u * u * (3.0 - 2.0 * u)
++        } else {
++            self.clock = None;
++            1.0
++        };
++        self.opacity = opacity;
++        surface.set_multiplier((opacity * u32::MAX as f32) as u32);
++    }
++}
++
++#[derive(Default, Debug)]
++struct GroupState {
++    chrome: ChromeFade,
++    subsurfaces: Vec<SubsurfaceInstance>,
++    motions: Vec<(usize, Motion, Rectangle)>,
++    pending: bool,
++    deadline: Option<Instant>,
++}
++
++// Hold no surfaces alive after the parent window closes.
++struct Frame(Weak<Mutex<GroupState>>);
++
++
++impl Dispatch<wl_callback::WlCallback, Frame> for SctkState {
++    fn event(
++        _: &mut Self,
++        _: &wl_callback::WlCallback,
++        _: wl_callback::Event,
++        frame: &Frame,
++        _: &Connection,
++        qh: &QueueHandle<Self>,
++    ) {
++        let Some(group) = frame.0.upgrade() else {
++            return;
++        };
++        let mut state = group.lock().unwrap();
++        state.pending = false;
++        state.advance(Instant::now(), Some((qh, frame)));
++    }
++}
++
++impl Frame {
++    // A hidden output can stop delivering callbacks. Keep the transition
++    // bounded without queuing more requests or keeping the window alive.
++    fn watch(group: Weak<Mutex<GroupState>>, period: Duration) {
++        let _ = std::thread::Builder::new()
++            .name("grid-fallback".into())
++            .spawn(move || {
++                let mut wait = period;
++                loop {
++                    std::thread::sleep(wait);
++                    let Some(group) = group.upgrade() else { break };
++                    let mut state = group.lock().unwrap();
++                    if state.motions.is_empty() || !state.pending {
++                        break;
++                    }
++                    let now = Instant::now();
++                    if state.deadline.is_some_and(|deadline| now >= deadline) {
++                        state.advance(now, None);
++                    }
++                    wait = state
++                        .deadline
++                        .unwrap()
++                        .saturating_duration_since(Instant::now());
++                }
++            });
++    }
++}
++
++impl GroupState {
++    fn advance(
++        &mut self,
++        now: Instant,
++        callback: Option<(&QueueHandle<SctkState>, &Frame)>,
++    ) {
++        let Self {
++            motions,
++            subsurfaces,
++            pending,
++            chrome,
++            deadline,
++        } = self;
++        let Some((index, motion, _)) = motions.first() else {
++            return;
++        };
++        let period = motion.period;
++        let parent = subsurfaces[*index].parent.clone();
++        if !parent.is_alive() {
++            motions.clear();
++            return;
++        }
++        // The fallback may have moved the previews just before this callback.
++        // Re-arm the callback without submitting a second, nearly identical
++        // position. Keep the existing fallback deadline to avoid drift.
++        if let Some((qh, frame)) = callback
++            && deadline.is_some_and(|next| next.saturating_duration_since(now)
++                > period / 3)
++        {
++            let child = &subsurfaces[*index].wl_surface;
++            _ = child.frame(qh, Frame(frame.0.clone()));
++            child.commit();
++            *pending = true;
++            parent.commit();
++            if let Some(backend) = parent.backend().upgrade() {
++                let _ = backend.flush();
++            }
++            return;
++        }
++        chrome.sample(Some(motion), now);
++        *deadline = Some(now + period);
++        motions.retain(|(index, motion, target)| {
++            let elapsed =
++                now.saturating_duration_since(*motion.clock.get().unwrap());
++            let running = elapsed < motion.duration;
++            let bounds = if running {
++                (motion.interpolate)(motion.from, *target, elapsed)
++            } else {
++                *target
++            };
++            let surface = &mut subsurfaces[*index];
++            if motion.stationary {
++                if let Some(modifier) = &surface.wp_alpha_modifier_surface {
++                    modifier.set_multiplier((chrome.opacity * u32::MAX as f32) as u32);
++                }
++            } else {
++                surface.set_bounds(bounds);
++            }
++            // Request one callback on the first still-moving preview.
++            // Its geometry commit also submits the callback request.
++            if running && !*pending
++                && let Some((qh, frame)) = callback
++            {
++                _ = surface.wl_surface.frame(qh, Frame(frame.0.clone()));
++                *pending = true;
++            }
++            surface.wl_surface.commit();
++            running
++        });
++        parent.commit();
++        if let Some(backend) = parent.backend().upgrade() {
++            let _ = backend.flush();
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub(crate) struct SubsurfaceInstance {
+     pub(crate) wl_surface: WlSurface,
+@@ -629,6 +913,8 @@ pub(crate) struct SubsurfaceInstance {
+     pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+     pub(crate) wp_alpha_modifier_surface: Option<WpAlphaModifierSurfaceV1>,
+     pub(crate) wl_buffer: Option<WlBuffer>,
++    pub(crate) clock: Option<Arc<OnceLock<Instant>>>,
++    pub(crate) origin: Option<Rectangle>,
+     pub(crate) bounds: Option<Rectangle<f32>>,
+     pub(crate) transform: wl_output::Transform,
+     pub(crate) z: i32,
+@@ -636,11 +922,23 @@ pub(crate) struct SubsurfaceInstance {
+ }
+ 
+ impl SubsurfaceInstance {
++    fn set_bounds(&mut self, bounds: Rectangle) {
++        self.wl_subsurface
++            .set_position(bounds.x as i32, bounds.y as i32);
++        self.wp_viewport.set_destination(
++            (bounds.width as i32).max(1),
++            (bounds.height as i32).max(1),
++        );
++        self.bounds = Some(bounds);
++    }
++
+     // TODO correct damage? no damage/commit if unchanged?
+     fn attach_and_commit(
+         &mut self,
+         info: &SubsurfaceInfo,
++        bounds: Rectangle,
+         state: &mut SubsurfaceState,
++        fade: f32,
+     ) {
+         let buffer_changed;
+ 
+@@ -676,15 +974,9 @@ impl SubsurfaceInstance {
+         };
+ 
+         // XXX scale factor?
+-        let bounds_changed = self.bounds != Some(info.bounds);
+-        // wlroots seems to have issues changing buffer without running this
++        let bounds_changed = self.bounds != Some(bounds);
+         if bounds_changed || buffer_changed {
+-            self.wl_subsurface
+-                .set_position(info.bounds.x as i32, info.bounds.y as i32);
+-            self.wp_viewport.set_destination(
+-                info.bounds.width as i32,
+-                info.bounds.height as i32,
+-            );
++            self.set_bounds(bounds);
+         }
+         let transform_changed = self.transform != info.transform;
+         if transform_changed {
+@@ -694,19 +986,17 @@ impl SubsurfaceInstance {
+             self.wl_surface.attach(Some(&buffer), 0, 0);
+             self.wl_surface.damage(0, 0, i32::MAX, i32::MAX);
+         }
+-        if buffer_changed || bounds_changed || transform_changed {
++        // Alpha is double-buffered. Submit it with the buffer, including
++        // the first frame of an otherwise stationary workspace.
++        if let Some(modifier) = &self.wp_alpha_modifier_surface {
++            modifier.set_multiplier(((info.alpha * fade).clamp(0., 1.) * u32::MAX as f32) as u32);
++        }
++        if buffer_changed || bounds_changed || transform_changed || info.motion.is_some() {
+             _ = self.wl_surface.frame(&state.qh, self.wl_surface.clone());
+             self.wl_surface.commit();
+         }
+ 
+-        if let Some(wp_alpha_modifier_surface) = &self.wp_alpha_modifier_surface
+-        {
+-            let alpha = (info.alpha.clamp(0.0, 1.0) * u32::MAX as f32) as u32;
+-            wp_alpha_modifier_surface.set_multiplier(alpha);
+-        }
+-
+         self.wl_buffer = Some(buffer);
+-        self.bounds = Some(info.bounds);
+         self.transform = info.transform;
+         self.z = info.z;
+     }
+@@ -730,6 +1020,7 @@ impl Drop for SubsurfaceInstance {
+ 
+ #[derive(Debug)]
+ pub(crate) struct SubsurfaceInfo {
++    motion: Option<Motion>,
+     pub buffer: SubsurfaceBuffer,
+     pub bounds: Rectangle<f32>,
+     pub alpha: f32,
+@@ -784,6 +1075,7 @@ pub(crate) fn remove_iced_subsurface(surface: &WlSurface) {
+ 
+ #[must_use]
+ pub struct Subsurface {
++    motion: Option<Motion>,
+     buffer: SubsurfaceBuffer,
+     width: Length,
+     height: Length,
+@@ -848,10 +1140,39 @@ where
+         _cursor: mouse::Cursor,
+         _viewport: &Rectangle,
+     ) {
++        // Preview pixels live below the controls. Paint a rounded inner
++        // edge on the parent without copying the capture into a texture.
++        if self.motion.is_some() && self.z == -1 {
++            use crate::core::{Border, Color, Shadow};
++            let bounds = layout.bounds();
++            _renderer.fill_quad(renderer::Quad {
++                bounds,
++                border: Border { radius: 12.0.into(), ..Default::default() },
++                shadow: Shadow {
++                    color: Color::from_rgba(0., 0., 0., 0.32),
++                    offset: Vector::new(0., 3.),
++                    blur_radius: 8.,
++                },
++                ..Default::default()
++            }, Color::TRANSPARENT);
++            _renderer.with_layer(bounds, |r| {
++                r.fill_quad(renderer::Quad {
++                    bounds: Rectangle { x: bounds.x - 6., y: bounds.y - 6.,
++                        width: bounds.width + 12., height: bounds.height + 12. },
++                    border: Border {
++                        color: Color::from_rgb(0.10, 0.10, 0.11),
++                        width: 6.,
++                        radius: 18.0.into(),
++                    },
++                    ..Default::default()
++                }, Color::TRANSPARENT);
++            });
++        }
+         // Instead of using renderer, we need to add surface to a list that is
+         // read by the iced-sctk shell.
+         SUBSURFACES.with(|subsurfaces| {
+             subsurfaces.borrow_mut().push(SubsurfaceInfo {
++                motion: self.motion.clone(),
+                 buffer: self.buffer.clone(),
+                 bounds: layout.bounds(),
+                 alpha: self.alpha,
+@@ -866,6 +1187,7 @@ impl Subsurface {
+     pub fn new(buffer: SubsurfaceBuffer) -> Self {
+         Self {
+             buffer,
++            motion: None,
+             // Matches defaults of image widget
+             width: Length::Shrink,
+             height: Length::Shrink,
+@@ -876,6 +1198,11 @@ impl Subsurface {
+         }
+     }
+ 
++    pub fn motion(mut self, motion: Option<Motion>) -> Self {
++        self.motion = motion;
++        self
++    }
++
+     pub fn width(mut self, width: Length) -> Self {
+         self.width = width;
+         self

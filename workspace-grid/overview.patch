@@ -1,0 +1,994 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 03b646c..e95cc31 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -648,7 +648,6 @@ dependencies = [
+ [[package]]
+ name = "build_helpers"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "cfg_aliases",
+ ]
+@@ -1040,7 +1039,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-config"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "atomicwrites",
+  "cosmic-config-derive",
+@@ -1061,7 +1059,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-config-derive"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "quote",
+  "syn 3.0.10",
+@@ -1084,7 +1081,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-launch"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "bstr",
+  "cosmic-settings-config",
+@@ -1177,7 +1173,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-theme"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "almost",
+  "configparser",
+@@ -1199,6 +1194,7 @@ dependencies = [
+  "aliasable",
+  "anyhow",
+  "ash",
++ "async-io",
+  "bytemuck",
+  "calloop",
+  "calloop-wayland-source",
+@@ -2428,7 +2424,6 @@ dependencies = [
+ [[package]]
+ name = "iced"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "build_helpers",
+  "dnd",
+@@ -2450,7 +2445,6 @@ dependencies = [
+ [[package]]
+ name = "iced_accessibility"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "accesskit",
+  "accesskit_winit",
+@@ -2459,7 +2453,6 @@ dependencies = [
+ [[package]]
+ name = "iced_core"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "bitflags 2.13.2",
+  "build_helpers",
+@@ -2485,7 +2478,6 @@ dependencies = [
+ [[package]]
+ name = "iced_debug"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "iced_core",
+  "iced_futures",
+@@ -2495,7 +2487,6 @@ dependencies = [
+ [[package]]
+ name = "iced_futures"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "futures",
+  "iced_core",
+@@ -2509,7 +2500,6 @@ dependencies = [
+ [[package]]
+ name = "iced_graphics"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "bitflags 2.13.2",
+  "bytemuck",
+@@ -2530,7 +2520,6 @@ dependencies = [
+ [[package]]
+ name = "iced_program"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "iced_graphics",
+  "iced_runtime",
+@@ -2539,7 +2528,6 @@ dependencies = [
+ [[package]]
+ name = "iced_renderer"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "iced_graphics",
+  "iced_tiny_skia",
+@@ -2551,7 +2539,6 @@ dependencies = [
+ [[package]]
+ name = "iced_runtime"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "build_helpers",
+  "bytes",
+@@ -2567,7 +2554,6 @@ dependencies = [
+ [[package]]
+ name = "iced_tiny_skia"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "bytemuck",
+  "cosmic-text",
+@@ -2584,7 +2570,6 @@ dependencies = [
+ [[package]]
+ name = "iced_wgpu"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "as-raw-xcb-connection",
+  "bitflags 2.13.2",
+@@ -2616,7 +2601,6 @@ dependencies = [
+ [[package]]
+ name = "iced_widget"
+ version = "0.14.2"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "build_helpers",
+  "cosmic-client-toolkit",
+@@ -2635,7 +2619,6 @@ dependencies = [
+ [[package]]
+ name = "iced_winit"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "build_helpers",
+  "cosmic-client-toolkit",
+@@ -3212,7 +3195,6 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ [[package]]
+ name = "libcosmic"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic#be7937d5c2495d002311709d0e68c3f8f845265a"
+ dependencies = [
+  "apply",
+  "ashpd",
+diff --git a/Cargo.toml b/Cargo.toml
+index eeb14e9..7418984 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -5,6 +5,7 @@ edition = "2024"
+ rust-version = "1.93"
+ 
+ [dependencies]
++async-io = "2.6.0"
+ anyhow = "1.0.102"
+ calloop = { version = "0.14.4", features = ["executor"] }
+ clap = { version = "4", features = ["derive"] }
+@@ -63,3 +64,5 @@ opt-level = 1
+ # libcosmic = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++
++[workspace]
+diff --git a/i18n/en/cosmic_workspaces.ftl b/i18n/en/cosmic_workspaces.ftl
+index bcd278a..8aacf1e 100644
+--- a/i18n/en/cosmic_workspaces.ftl
++++ b/i18n/en/cosmic_workspaces.ftl
+@@ -1,2 +1,7 @@
+ workspace = Workspace { $number }
+ new-workspace = New Workspace
++
++grid-focus = Single workspace · Tab
++grid-close = Close · Esc
++grid-drop = Drop window here
++grid-empty = Empty workspace
+diff --git a/i18n/fi/cosmic_workspaces.ftl b/i18n/fi/cosmic_workspaces.ftl
+index c4940e7..492ed5a 100644
+--- a/i18n/fi/cosmic_workspaces.ftl
++++ b/i18n/fi/cosmic_workspaces.ftl
+@@ -1,2 +1,7 @@
+ workspace = Työtila { $number }
+ new-workspace = Uusi työtila
++
++grid-focus = Yksi työtila · Tab
++grid-close = Sulje · Esc
++grid-drop = Pudota ikkuna tähän
++grid-empty = Tyhjä työtila
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index df83810..7d2ce1f 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -36,6 +36,7 @@ pub use mock::{
+ 
+ #[derive(Clone, Debug, Default)]
+ pub struct CaptureFilter {
++    pub all_workspace_windows: bool,
+     pub workspaces_on_outputs: Vec<wl_output::WlOutput>,
+     pub toplevels_on_workspaces: Vec<ExtWorkspaceHandleV1>,
+ }
+@@ -51,6 +52,11 @@ impl CaptureFilter {
+     }
+ 
+     pub fn toplevel_matches(&self, info: &ToplevelInfo) -> bool {
++        // Workspace removal can arrive before the window's new membership.
++        // Keep its preview alive across that handoff, even for static windows.
++        if self.all_workspace_windows {
++            return !info.workspace.is_empty();
++        }
+         info.workspace
+             .iter()
+             .any(|workspace| self.toplevels_on_workspaces.contains(workspace))
+diff --git a/src/backend/wayland/mod.rs b/src/backend/wayland/mod.rs
+index 937622d..b415781 100644
+--- a/src/backend/wayland/mod.rs
++++ b/src/backend/wayland/mod.rs
+@@ -202,7 +202,48 @@ impl AppData {
+     }
+ 
+     fn invalidate_capture_filter(&self) {
+-        for (source, capture) in self.captures.borrow_mut().iter_mut() {
++        let captures = self.captures.borrow();
++        if self.capture_filter.all_workspace_windows {
++            // Look up each window once. Queue visible desktop captures ahead
++            // of background windows so they can start animating immediately.
++            let mut background = Vec::new();
++            for info in self.toplevel_info_state.toplevels() {
++                let key = CaptureSource::Toplevel(info.foreign_toplevel.clone());
++                let Some(capture) = captures.get(&key) else {
++                    continue;
++                };
++                if !self.capture_filter.toplevel_matches(info) {
++                    capture.stop();
++                } else if self
++                    .capture_filter
++                    .toplevels_on_workspaces
++                    .iter()
++                    .any(|w| info.workspace.contains(w))
++                {
++                    capture.start(&self.screencopy_state, &self.qh);
++                } else {
++                    background.push(capture);
++                }
++            }
++            for (source, capture) in captures.iter() {
++                if matches!(source, CaptureSource::Workspace(_)) {
++                    capture.stop();
++                }
++            }
++            for capture in background {
++                capture.start(&self.screencopy_state, &self.qh);
++            }
++            return;
++        }
++        if self.capture_filter.toplevels_on_workspaces.is_empty()
++            && self.capture_filter.workspaces_on_outputs.is_empty()
++        {
++            for capture in captures.values() {
++                capture.stop();
++            }
++            return;
++        }
++        for (source, capture) in captures.iter() {
+             let matches = self.matches_capture_filter(source);
+             if matches {
+                 capture.start(&self.screencopy_state, &self.qh);
+diff --git a/src/backend/wayland/screencopy.rs b/src/backend/wayland/screencopy.rs
+index b9692e0..82c6d18 100644
+--- a/src/backend/wayland/screencopy.rs
++++ b/src/backend/wayland/screencopy.rs
+@@ -21,6 +21,7 @@ pub struct ScreencopySession {
+     // swapchain buffers
+     buffers: Option<[Buffer; BUFFER_COUNT]>,
+     session: CaptureSession,
++    generation: Arc<()>,
+     // Future signaled when buffer is signaled.
+     // if triple buffer is used, will need more than one.
+     release: Option<SubsurfaceBufferRelease>,
+@@ -46,6 +47,7 @@ impl ScreencopySession {
+             formats: None,
+             buffers: None,
+             session,
++            generation: Arc::new(()),
+             release: None,
+         }
+     }
+@@ -158,7 +160,14 @@ impl ScreencopyHandler for AppData {
+         let conn = conn.clone();
+         let release = session.release.take();
+         let qh = qh.clone();
++        // The first preview is ready now. Let the grid move that same
++        // buffer before asking a live video/window for another frame.
++        let hold = release.is_none() && self.capture_filter.all_workspace_windows;
++        let generation = Arc::downgrade(&session.generation);
+         self.thread_pool.spawn_ok(async move {
++            if hold {
++                async_io::Timer::after(crate::view::flight::DURATION).await;
++            }
+             if let Some(release) = release {
+                 // Wait for buffer to be released by server
+                 release.await;
+@@ -167,7 +176,10 @@ impl ScreencopyHandler for AppData {
+             let Some(session) = session.as_mut() else {
+                 return;
+             };
+-            session.attach_buffer_and_commit(&capture_clone, &conn, &qh);
++            // The grid may have closed and reopened while we waited.
++            if generation.ptr_eq(&Arc::downgrade(&session.generation)) {
++                session.attach_buffer_and_commit(&capture_clone, &conn, &qh);
++            }
+         });
+ 
+         // Clear `buffer_damage` for front buffer; accumulate for other buffers.
+diff --git a/src/main.rs b/src/main.rs
+index 9671265..f54b9bf 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -64,7 +64,11 @@ struct CosmicWorkspacesConfig {
+ #[derive(Parser, Debug, Clone)]
+ #[command(author, version, about, long_about = None)]
+ #[command(propagate_version = true)]
+-pub struct Args {}
++pub struct Args {
++    /// Initialize the grid without capturing or showing any windows.
++    #[arg(long)]
++    background: bool,
++}
+ 
+ #[derive(Default, Debug, Clone)]
+ pub struct WorkspaceCommands;
+@@ -87,14 +91,18 @@ impl CosmicFlags for Args {
+ 
+ #[derive(Clone, Debug)]
+ enum Msg {
++    FinishClose(u64),
+     WaylandEvent(WaylandEvent),
+     Wayland(backend::Event),
+     Close,
++    ToggleGrid,
+     ActivateWorkspace(ExtWorkspaceHandleV1),
+     #[allow(dead_code)]
+     CloseWorkspace(ExtWorkspaceHandleV1),
+     ActivateToplevel(ExtForeignToplevelHandleV1),
+     CloseToplevel(ExtForeignToplevelHandleV1),
++    HoverPreview(ExtForeignToplevelHandleV1, bool),
++    HoverFrame(ExtForeignToplevelHandleV1, std::time::Instant),
+     StartDrag(DragSurface),
+     DndEnter(DropTarget, f64, f64, Vec<String>),
+     DndLeave(DropTarget),
+@@ -152,6 +160,7 @@ impl Workspace {
+ 
+ #[derive(Clone, Debug)]
+ struct Toplevel {
++    hover: view::flight::Hover,
+     handle: ExtForeignToplevelHandleV1,
+     info: ToplevelInfo,
+     img: Option<backend::CaptureImage>,
+@@ -161,6 +170,7 @@ struct Toplevel {
+ 
+ #[derive(Clone)]
+ struct Output {
++    refresh_mhz: i32,
+     handle: wl_output::WlOutput,
+     name: String,
+     width: i32,
+@@ -169,6 +179,7 @@ struct Output {
+ 
+ #[derive(Debug)]
+ struct LayerSurface {
++    opening: view::flight::Opening,
+     output: wl_output::WlOutput,
+     // for transitions, would need windows in more than one workspace? But don't capture all of
+     // them all the time every frame.
+@@ -200,6 +211,9 @@ struct App {
+         Vec<zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1>,
+     conn: Option<Connection>,
+     visible: bool,
++    closing: Option<view::flight::Opening>,
++    close_generation: u64,
++    grid: bool,
+     wayland_cmd_sender: Option<calloop::channel::Sender<backend::Cmd>>,
+     drag_surface: Option<(DragSurface, Size)>,
+     conf: Conf,
+@@ -249,6 +263,7 @@ impl App {
+         self.layer_surfaces.insert(
+             id,
+             LayerSurface {
++                opening: Default::default(),
+                 output: output.clone(),
+             },
+         );
+@@ -286,16 +301,22 @@ impl App {
+     }
+ 
+     fn toggle(&mut self) -> Task<cosmic::Action<Msg>> {
+-        if self.visible {
+-            self.hide()
++        if self.visible && self.closing.is_none() {
++            self.zoom_back()
+         } else {
+             self.show()
+         }
+     }
+ 
+     fn show(&mut self) -> Task<cosmic::Action<Msg>> {
++        if self.closing.take().is_some() {
++            for surface in self.layer_surfaces.values_mut() {
++                surface.opening = Default::default();
++            }
++        }
+         if !self.visible {
+             self.visible = true;
++            self.grid = true;
+             let outputs = self.outputs.clone();
+             let cmd = Task::batch(
+                 outputs
+@@ -317,6 +338,26 @@ impl App {
+         }
+     }
+ 
++    fn zoom_back(&mut self) -> Task<cosmic::Action<Msg>> {
++        if self.closing.is_some() || !self.visible {
++            return Task::none();
++        }
++        if !self.grid || self.drag_surface.is_some() || self.action_on_typing_activated
++            || !self.layer_surfaces.values().any(|s| s.opening.get().is_some())
++        {
++            return self.hide();
++        }
++        self.close_generation = self.close_generation.wrapping_add(1);
++        let generation = self.close_generation;
++        let clock = view::flight::Opening::default();
++        clock.get_or_init(std::time::Instant::now);
++        self.closing = Some(clock);
++        Task::perform(async move {
++            async_io::Timer::after(view::flight::RETURN_DURATION).await;
++            Msg::FinishClose(generation)
++        }, cosmic::Action::App)
++    }
++
+     // Close all shell surfaces
+     fn hide(&mut self) -> Task<cosmic::Action<Msg>> {
+         if let Some(interface) = self.dbus_interface.clone() {
+@@ -352,7 +393,12 @@ impl App {
+         }
+         self.action_on_typing_activated = false;
+ 
++        self.closing = None;
+         self.visible = false;
++        for t in &mut self.toplevels.0 {
++            t.hover = Default::default();
++        }
++        self.drop_target = None;
+         self.update_capture_filter();
+ 
+         let end_dnd_task = if self.drag_surface.take().is_some() {
+@@ -380,8 +426,13 @@ impl App {
+     fn update_capture_filter(&mut self) {
+         let mut capture_filter = backend::CaptureFilter::default();
+         if self.visible {
+-            capture_filter.workspaces_on_outputs =
+-                self.outputs.iter().map(|x| x.handle.clone()).collect();
++            // The grid needs individual windows, never full desktop copies.
++            if self.grid {
++                capture_filter.all_workspace_windows = true;
++            } else {
++                capture_filter.workspaces_on_outputs =
++                    self.outputs.iter().map(|x| x.handle.clone()).collect();
++            }
+             capture_filter.toplevels_on_workspaces = self
+                 .workspaces
+                 .0
+@@ -461,6 +512,9 @@ impl App {
+         &mut self,
+         workspace_handle: ObjectId,
+     ) -> Option<Task<cosmic::Action<Msg>>> {
++        if self.grid {
++            return None;
++        }
+         if let Some((cur_window, _)) = self.layer_surfaces.iter().find(|(_, layer_surface)| {
+             self.workspaces
+                 .for_output(&layer_surface.output)
+@@ -528,14 +582,16 @@ impl Application for App {
+     type Message = Msg;
+     type Executor = cosmic::SingleThreadExecutor;
+     type Flags = Args;
+-    const APP_ID: &'static str = "com.system76.CosmicWorkspaces";
++    const APP_ID: &'static str = "io.github.petkarp.WorkspaceGrid";
+ 
+-    fn init(mut core: cosmic::app::Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Msg>>) {
++    fn init(mut core: cosmic::app::Core, flags: Self::Flags) -> (Self, Task<cosmic::Action<Msg>>) {
+         core.set_app_type(cosmic::core::AppType::System);
+         core.set_auto_blur(Auto::Popup | Auto::Window);
+         (
+             Self {
+                 core,
++                visible: !flags.background,
++                grid: true,
+                 scroll: DiscreteScrollState::default().rate_limit(Some(SCROLL_RATE_LIMIT)),
+                 ..Default::default()
+             },
+@@ -546,7 +602,59 @@ impl Application for App {
+ 
+     fn update(&mut self, message: Msg) -> Task<cosmic::Action<Msg>> {
+         match message {
++            Msg::HoverPreview(handle, over) => {
++                if self.visible && self.grid && self.closing.is_none()
++                    && let Some(t) = self.toplevels.for_handle_mut(&handle)
++                    && t.hover.over != over
++                {
++                    let now = std::time::Instant::now();
++                    t.hover.retarget(over, now);
++                    return Task::done(cosmic::Action::App(Msg::HoverFrame(handle, now)));
++                }
++            }
++            Msg::HoverFrame(handle, start) => {
++                if self.visible && self.grid && self.closing.is_none()
++                    && let Some(t) = self.toplevels.for_handle_mut(&handle)
++                    && t.hover.start == Some(start)
++                    && t.hover.advance(std::time::Instant::now())
++                {
++                    let refresh = self.outputs.iter().find(|o| t.info.output.contains(&o.handle)).map_or(0, |o| o.refresh_mhz);
++                    return Task::perform(async move {
++                        async_io::Timer::after(view::flight::frame_period(refresh)).await;
++                        Msg::HoverFrame(handle, start)
++                    }, cosmic::Action::App);
++                }
++            }
++            Msg::FinishClose(generation) => {
++                if self.closing.is_some() && self.close_generation == generation {
++                    return self.hide();
++                }
++            }
++            Msg::ToggleGrid => {
++                if self.closing.is_some() {
++                    return self.show();
++                }
++                if self.visible && self.drag_surface.is_none() {
++                    self.grid = !self.grid;
++                    if self.grid {
++                        for surface in self.layer_surfaces.values_mut() {
++                            surface.opening = Default::default();
++                        }
++                    }
++                    self.drop_target = None;
++                    self.rects.clear();
++                    self.sub_ctr += 1;
++                    self.update_capture_filter();
++                    if self.grid {
++                        return Task::batch(self.layer_surfaces.keys().map(|id| {
++                            cosmic::iced::platform_specific::shell::commands::blur::blur(*id, None)
++                                .discard()
++                        }));
++                    }
++                }
++            }
+             Msg::Rectangle(u) => match u {
++                RectangleUpdate::Rectangle(_) if self.grid => {}
+                 RectangleUpdate::Rectangle(r) => {
+                     self.rects.insert(r.0.clone(), r.1);
+                     if self.visible {
+@@ -568,6 +676,7 @@ impl Application for App {
+                 }
+             },
+             Msg::SourceFinished => {
++                self.drop_target = None;
+                 self.drag_surface = None;
+             }
+             Msg::WaylandEvent(evt) => match evt {
+@@ -585,6 +694,7 @@ impl Application for App {
+                                 (info.logical_size, info.name)
+                             {
+                                 self.outputs.push(Output {
++                                    refresh_mhz: info.modes.iter().find(|m| m.current).map_or(0, |m| m.refresh_rate),
+                                     handle: output.clone(),
+                                     name: name.clone(),
+                                     width,
+@@ -600,6 +710,9 @@ impl Application for App {
+                             if let Some(output) =
+                                 self.outputs.iter_mut().find(|x| x.handle == output)
+                             {
++                                if let Some(mode) = info.modes.iter().find(|m| m.current) {
++                                    output.refresh_mhz = mode.refresh_rate;
++                                }
+                                 if let Some((width, height)) = info.logical_size {
+                                     output.width = width;
+                                     output.height = height;
+@@ -676,6 +789,7 @@ impl Application for App {
+                         )
+                         .map(cosmic::Action::App);
+                         self.toplevels.0.push(Toplevel {
++                            hover: Default::default(),
+                             icon: None,
+                             handle,
+                             info,
+@@ -684,7 +798,7 @@ impl Application for App {
+                         });
+                         // Close workspaces view if a window spawns while open
+                         #[cfg(not(feature = "mock-backend"))]
+-                        if self.visible {
++                        if self.visible && !self.grid {
+                             return Task::batch([icon_task, self.hide()]);
+                         }
+                         return icon_task;
+@@ -791,16 +905,19 @@ impl Application for App {
+                 }
+             }
+             Msg::Close => {
+-                return self.hide();
++                return self.zoom_back();
+             }
+             Msg::ActivateWorkspace(workspace_handle) => {
+                 if let Some(workspace) = self.workspaces.for_handle(&workspace_handle)
+                     && workspace.is_active()
+                 {
+-                    return self.hide();
++                    return self.zoom_back();
+                 }
+ 
+                 self.send_wayland_cmd(backend::Cmd::ActivateWorkspace(workspace_handle.clone()));
++                if self.grid {
++                    return self.hide();
++                }
+                 if let Some(value) = self.update_active_workspace(workspace_handle.id()) {
+                     return value;
+                 }
+@@ -1020,7 +1137,7 @@ impl Application for App {
+             Msg::DBus(evt) => {
+                 return match evt {
+                     dbus::Event::Show => self.show(),
+-                    dbus::Event::Hide => self.hide(),
++                    dbus::Event::Hide => self.zoom_back(),
+                 };
+             }
+             Msg::PanelContainerEntries(entries) => {
+@@ -1083,6 +1200,11 @@ impl Application for App {
+                     None
+                 }
+             }
++            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
++                key: Key::Named(Named::Tab),
++                repeat: false,
++                ..
++            }) => Some(Msg::ToggleGrid),
+             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                 key: Key::Named(Named::Escape),
+                 ..
+diff --git a/src/view/mod.rs b/src/view/mod.rs
+index ae2b727..9250edc 100644
+--- a/src/view/mod.rs
++++ b/src/view/mod.rs
+@@ -67,12 +67,19 @@ where
+     .into()
+ }
+ 
++pub(crate) mod flight;
++mod grid;
++mod layout;
++
+ pub(crate) fn layer_surface<'a>(
+     app: &'a App,
+     surface: &'a LayerSurface,
+     window_id: window::Id,
+     rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
+ ) -> cosmic::Element<'a, Msg> {
++    if app.grid {
++        return grid::overview(app, surface, window_id, rectangle_track);
++    }
+     let mut drag_toplevel = None;
+     let mut drag_workspace = None;
+     match &app.drag_surface {
+@@ -263,21 +270,21 @@ fn workspace_item(
+         if effective_width > effective_height {
+             (
+                 // Landscape: fix height
+-                widget::container(capture_image(Some(img), 1.0)).max_height(126.0),
++                widget::container(capture_image(Some(img), 1.0, None, false)).max_height(126.0),
+                 126.0,
+                 126.0 * effective_width as f32 / effective_height as f32,
+             )
+         } else {
+             (
+                 // Portrait: fix width
+-                widget::container(capture_image(Some(img), 1.0)).max_width(160),
++                widget::container(capture_image(Some(img), 1.0, None, false)).max_width(160),
+                 160.0 * effective_height as f32 / effective_width as f32,
+                 160.0,
+             )
+         }
+     } else {
+         (
+-            widget::container(capture_image(None, 1.0))
++            widget::container(capture_image(None, 1.0, None, false))
+                 .max_height(126.0)
+                 .max_width(224.0),
+             126.0,
+@@ -531,6 +538,8 @@ fn workspaces_sidebar<'a>(
+ fn toplevel_preview(
+     toplevel: &Toplevel,
+     is_being_dragged: bool,
++    overlay: bool,
++    flight: Option<flight::Flight>,
+     window_id: window::Id,
+     rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
+ ) -> cosmic::Element<'static, Msg> {
+@@ -574,27 +583,34 @@ fn toplevel_preview(
+             }))
+             .apply(widget::container)
+             .width(Length::Fill),
+-        close_button(Msg::CloseToplevel(toplevel.handle.clone()))
++        if !overlay || toplevel.hover.over {
++            close_button(Msg::CloseToplevel(toplevel.handle.clone()))
++        } else {
++            widget::space::horizontal().width(26).into()
++        }
+     ]
+     .spacing(8)
+     .padding([0, 0, 2, 0])
+     .align_y(Alignment::Center);
+     let alpha = if is_being_dragged { 0.5 } else { 1.0 };
+-    let content = capture_image(toplevel.img.as_ref(), alpha);
++    let moving = flight.is_some();
++    let content = capture_image(toplevel.img.as_ref(), alpha, flight, overlay);
+ 
+-    let preview = widget::button::custom(if toplevel.pending_move.is_some() || is_being_dragged {
+-        Element::from(content)
+-    } else {
+-        Element::from(rectangle_track.container(
+-            RectId {
+-                id: window_id,
+-                toplevel_id: Some(toplevel.handle.id()),
+-                widget_id: None,
+-                workspaces_id: Some(toplevel.info.workspace.iter().map(|h| h.id()).collect()),
+-            },
+-            content,
+-        ))
+-    })
++    let preview = widget::button::custom(
++        if moving || toplevel.pending_move.is_some() || is_being_dragged {
++            Element::from(content)
++        } else {
++            Element::from(rectangle_track.container(
++                RectId {
++                    id: window_id,
++                    toplevel_id: Some(toplevel.handle.id()),
++                    widget_id: None,
++                    workspaces_id: Some(toplevel.info.workspace.iter().map(|h| h.id()).collect()),
++                },
++                content,
++            ))
++        },
++    )
+     .selected(
+         toplevel
+             .info
+@@ -604,25 +620,44 @@ fn toplevel_preview(
+     .class(cosmic::theme::Button::Image)
+     .on_press(Msg::ActivateToplevel(toplevel.handle.clone()));
+ 
+-    widget::mouse_area(crate::widgets::size_cross_nth(
+-        vec![title.into(), preview.into()],
+-        Axis::Vertical,
+-        1, // Allocate width to match capture image
+-    ))
+-    .on_middle_press(Msg::CloseToplevel(toplevel.handle.clone()))
+-    .into()
++    let tile: Element<'static, Msg> = if overlay {
++        iced::widget::stack![
++            preview,
++            widget::container(title).padding(8).width(Length::Fill)
++        ]
++        .into()
++    } else {
++        crate::widgets::size_cross_nth(vec![title.into(), preview.into()], Axis::Vertical, 1).into()
++    };
++    let area = widget::mouse_area(tile)
++        .on_middle_press(Msg::CloseToplevel(toplevel.handle.clone()));
++    if overlay {
++        area.on_enter(Msg::HoverPreview(toplevel.handle.clone(), true))
++            .on_exit(Msg::HoverPreview(toplevel.handle.clone(), false)).into()
++    } else {
++        area.into()
++    }
+ }
+ 
+ fn toplevel_previews_entry<'a>(
+     toplevel: &'a Toplevel,
+     is_being_dragged: bool,
++    overlay: bool,
++    flight: Option<flight::Flight>,
+     window_id: window::Id,
+     rectangle_track: &rectangle_tracker::RectangleTracker<RectId>,
+ ) -> cosmic::Element<'a, Msg> {
+     // Dragged window still takes up space until moved, but isn't rendered while drag surface is
+     // shown.
+     let preview = crate::widgets::visibility_wrapper(
+-        toplevel_preview(toplevel, is_being_dragged, window_id, rectangle_track),
++        toplevel_preview(
++            toplevel,
++            is_being_dragged,
++            overlay,
++            flight,
++            window_id,
++            rectangle_track,
++        ),
+         !is_being_dragged,
+     );
+     let toplevel2 = toplevel.clone();
+@@ -632,7 +667,7 @@ fn toplevel_previews_entry<'a>(
+         DragSurface::Toplevel(toplevel.handle.clone()),
+         None,
+         preview.into(),
+-        move || toplevel_preview(&toplevel2, true, window_id, &track),
++        move || toplevel_preview(&toplevel2, true, false, None, window_id, &track),
+     )
+ }
+ 
+@@ -652,6 +687,8 @@ fn toplevel_previews<'a>(
+             toplevel_previews_entry(
+                 t,
+                 drag_toplevel == Some(&t.handle),
++                false,
++                None,
+                 window_id,
+                 rectangle_track,
+             )
+@@ -669,7 +706,12 @@ fn toplevel_previews<'a>(
+     .into()
+ }
+ 
+-fn capture_image(image: Option<&CaptureImage>, alpha: f32) -> cosmic::Element<'static, Msg> {
++fn capture_image(
++    image: Option<&CaptureImage>,
++    alpha: f32,
++    flight: Option<flight::Flight>,
++    overlay: bool,
++) -> cosmic::Element<'static, Msg> {
+     if let Some(image) = image {
+         #[cfg(feature = "no-subsurfaces")]
+         {
+@@ -679,8 +721,12 @@ fn capture_image(image: Option<&CaptureImage>, alpha: f32) -> cosmic::Element<'s
+         #[cfg(not(feature = "no-subsurfaces"))]
+         {
+             Subsurface::new(image.wl_buffer.clone())
++                // Native previews must sit below the parent for iced
++                // controls to paint over their pixels.
++                .z(if overlay { -1 } else { 0 })
+                 .alpha(alpha)
+                 .transform(image.transform)
++                .motion(flight.map(flight::Flight::motion))
+                 .into()
+         }
+     } else {
+diff --git a/src/widgets/toplevels/mod.rs b/src/widgets/toplevels/mod.rs
+index ddb6bd0..9cdd1e0 100644
+--- a/src/widgets/toplevels/mod.rs
++++ b/src/widgets/toplevels/mod.rs
+@@ -11,6 +11,8 @@ use toplevel_layout::{LayoutToplevel, ToplevelLayout, TwoRowColToplevelLayout};
+ 
+ pub fn toplevels<Msg>(children: Vec<cosmic::Element<Msg>>) -> Toplevels<Msg> {
+     Toplevels {
++        desktop: None,
++        lifts: Vec::new(),
+         // TODO configurable
+         layout: TwoRowColToplevelLayout::new(Axis::Horizontal, 16),
+         children,
+@@ -19,11 +21,73 @@ pub fn toplevels<Msg>(children: Vec<cosmic::Element<Msg>>) -> Toplevels<Msg> {
+ }
+ 
+ pub struct Toplevels<'a, Msg> {
++    lifts: Vec<f32>,
++    desktop: Option<(Size, Vec<Rectangle>)>,
+     layout: TwoRowColToplevelLayout,
+     children: Vec<cosmic::Element<'a, Msg>>,
+     _msg: PhantomData<Msg>,
+ }
+ 
++impl<Msg> Toplevels<'_, Msg> {
++    pub fn desktop(mut self, desktop: Option<(Size, Vec<Rectangle>)>, lifts: Vec<f32>) -> Self {
++        self.lifts = lifts;
++        self.desktop = desktop;
++        self
++    }
++}
++
++// Use the same coordinate system for all previews, including mixed horizontal
++// and vertical splits. Title controls overlay the preview and consume no layout space.
++fn desktop_slots(area: Size, screen: Size, windows: &[Rectangle]) -> Option<Vec<Rectangle>> {
++    if screen.width <= 0. || screen.height <= 0. || windows.is_empty() {
++        return None;
++    }
++    let sx = (area.width / screen.width).min(area.height / screen.height);
++    let sy = sx;
++    let left = (area.width - sx * screen.width) / 2.;
++    let top = (area.height - sy * screen.height) / 2.;
++    windows
++        .iter()
++        .map(|r| {
++            let x = r.x.max(0.);
++            let y = r.y.max(0.);
++            let width = ((r.x + r.width).min(screen.width) - x) * sx - 6.;
++            let height = ((r.y + r.height).min(screen.height) - y) * sy - 6.;
++            (width >= 80. && height >= 64.).then_some(Rectangle {
++                x: left + x * sx + 3.,
++                y: top + y * sy + 3.,
++                width,
++                height,
++            })
++        })
++        .collect()
++}
++
++#[test]
++fn keep_right_hand_stack_beside_tall_tile() {
++    let rect = |x, y, height| Rectangle {
++        x,
++        y,
++        width: 1900.,
++        height,
++    };
++    let slots = desktop_slots(
++        Size::new(1840., 1900.),
++        Size::new(3840., 2160.),
++        &[
++            rect(8., 40., 2000.),
++            rect(1924., 40., 990.),
++            rect(1924., 1050., 990.),
++        ],
++    )
++    .unwrap();
++    let (a, b, c) = (slots[0], slots[1], slots[2]);
++    assert!(a.x + a.width < b.x && b.y + b.height < c.y);
++    assert_eq!(b.x, c.x);
++    assert_eq!(a.y, b.y);
++    assert!((a.y + a.height - c.y - c.height).abs() < 0.01);
++}
++
+ impl<Msg> Widget<Msg, cosmic::Theme, cosmic::Renderer> for Toplevels<'_, Msg> {
+     fn size(&self) -> Size<Length> {
+         self.layout.size()
+@@ -35,6 +99,35 @@ impl<Msg> Widget<Msg, cosmic::Theme, cosmic::Renderer> for Toplevels<'_, Msg> {
+         renderer: &cosmic::Renderer,
+         limits: &layout::Limits,
+     ) -> layout::Node {
++        if let Some((screen, rects)) = &self.desktop
++            && let Some(slots) = desktop_slots(limits.max(), *screen, rects)
++        {
++            let nodes = self
++                .children
++                .iter_mut()
++                .zip(&mut tree.children)
++                .zip(slots)
++                .enumerate()
++                .map(|(index, ((child, state), mut slot))| {
++                    let lift = self.lifts.get(index).copied().unwrap_or_default();
++                    // Stay inside the six-pixel gutter even on a 4K monitor.
++                    let grow = lift * 0.015_f32.min(8. / slot.width.max(slot.height));
++                    slot.x -= slot.width * grow / 2.;
++                    slot.y -= slot.height * grow / 2.;
++                    slot.width *= 1. + grow;
++                    slot.height *= 1. + grow;
++                    let child_limits = layout::Limits::new(Size::ZERO, slot.size());
++                    let node = child.as_widget_mut().layout(state, renderer, &child_limits);
++                    let offset = Vector::new(
++                        ((slot.width - node.size().width) / 2.).max(0.),
++                        ((slot.height - node.size().height) / 2.).max(0.),
++                    );
++                    node.move_to(slot.position() + offset)
++                })
++                .collect();
++            return layout::Node::with_children(limits.max(), nodes);
++        }
++
+         // Call `.layout()` on each child with full limits to determine "preferred" sizes
+         let layout_toplevels = self
+             .children
