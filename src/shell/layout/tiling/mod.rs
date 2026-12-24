@@ -76,11 +76,41 @@ use wayland_backend::server::ClientId;
 
 mod blocker;
 mod grabs;
+mod spring;
 pub use self::blocker::*;
 pub use self::grabs::*;
 
-pub const ANIMATION_DURATION: Duration = Duration::from_millis(200);
-pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
+const CLOSE_REFLOW: Duration = Duration::from_millis(260);
+
+fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 1.;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
+    if matches!(duration, MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION) {
+        return t;
+    }
+    if duration == CLOSE_REFLOW {
+        // Zero velocity at each end, with a gentler peak than cubic ease-in-out.
+        t * t * (3. - 2. * t)
+    } else {
+        ease(EaseInOutCubic, 0., 1., t)
+    }
+}
+
+#[test]
+fn close_reflow_is_smooth_and_bounded() {
+    let f = |ms| layout_progress(Duration::from_millis(ms), CLOSE_REFLOW);
+    assert_eq!(f(0), 0.);
+    assert_eq!(f(130), 0.5);
+    assert_eq!(f(290), 1.);
+    assert!((1..=260).all(|ms| f(ms) >= f(ms - 1)));
+    assert!(f(10) < 0.01 && f(250) > 0.99);
+}
+
+pub const ANIMATION_DURATION: Duration = Duration::from_millis(180);
+pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(380);
+const RESTORE_DURATION: Duration = Duration::from_millis(340);
 pub const MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(150);
 pub const INITIAL_MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(500);
 
@@ -115,6 +145,7 @@ impl TargetZone {
 struct TreeQueue {
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
     animation_start: Option<Instant>,
+    origins: HashMap<NodeId, spring::Motion>,
 }
 
 impl TreeQueue {
@@ -133,6 +164,7 @@ impl TreeQueue {
 pub struct TilingLayout {
     output: Output,
     queue: TreeQueue,
+    focus_fade: Arc<std::sync::Mutex<FocusFade<NodeId>>>,
     backdrop_id: Id,
     swapping_stack_surface_id: Id,
     last_overview_hover: Option<(Option<Instant>, TargetZone)>,
@@ -355,6 +387,7 @@ impl TilingLayout {
         output: &Output,
     ) -> TilingLayout {
         TilingLayout {
+            focus_fade: Default::default(),
             queue: TreeQueue {
                 trees: {
                     let mut queue = VecDeque::new();
@@ -362,6 +395,7 @@ impl TilingLayout {
                     queue
                 },
                 animation_start: None,
+                origins: HashMap::new(),
             },
             output: output.clone(),
             backdrop_id: Id::new(),
@@ -418,7 +452,7 @@ impl TilingLayout {
             .and_then(|focus_stack| TilingLayout::last_active_window(&tree, focus_stack))
             .map(|(node_id, _)| node_id);
         let duration = if minimize_rect.is_some() {
-            MINIMIZE_ANIMATION_DURATION
+            RESTORE_DURATION
         } else {
             ANIMATION_DURATION
         };
@@ -500,8 +534,7 @@ impl TilingLayout {
                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
 
                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
-                self.queue
-                    .push_tree(tree, MINIMIZE_ANIMATION_DURATION, blocker);
+                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
                 return;
             }
 
@@ -538,8 +571,7 @@ impl TilingLayout {
                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
 
                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
-                self.queue
-                    .push_tree(tree, MINIMIZE_ANIMATION_DURATION, blocker);
+                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
                 return;
             }
         }
@@ -1303,6 +1335,17 @@ impl TilingLayout {
 
     pub fn tree(&self) -> &Tree<Data> {
         &self.queue.trees.back().unwrap().0
+    }
+
+    // Called immediately after unmapping a closing tile. Leave moves,
+    // minimization and interactive resize on their original timelines.
+    pub(crate) fn ease_close_reflow(&mut self) {
+        if self.queue.trees.len() > 1 {
+            let (_, duration, _) = self.queue.trees.back_mut().unwrap();
+            if *duration == ANIMATION_DURATION {
+                *duration = CLOSE_REFLOW;
+            }
+        }
     }
 
     pub fn unmap(
@@ -2361,6 +2404,7 @@ impl TilingLayout {
 
     pub fn animations_going(&self) -> bool {
         self.queue.animation_start.is_some()
+            || self.focus_fade.lock().unwrap().running(Instant::now())
     }
 
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
@@ -2381,16 +2425,35 @@ impl TilingLayout {
             }
         }
 
+        let now = Instant::now();
         if let Some(start) = self.queue.animation_start {
-            let duration_since_start = Instant::now().duration_since(start);
-            if duration_since_start
-                >= self
+            let elapsed = now.duration_since(start);
+            let duration = self.queue.trees[1].1;
+            // Redirect only ordinary layout changes whose client commits
+            // have cleared their blockers. Preserve minimize and swap timing.
+            let redirect = elapsed < duration
+                && ready_trees > 1
+                && self
                     .queue
                     .trees
-                    .get(1)
-                    .expect("Animation going without second tree?")
-                    .1
-            {
+                    .iter()
+                    .skip(1)
+                    .take(ready_trees)
+                    .all(|(_, d, b)| {
+                        matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW)
+                            && b.as_ref().is_none_or(|b| b.is_processed())
+                    });
+            if elapsed >= duration || redirect {
+                if redirect {
+                    let frame = spring::Frame {
+                        spring: spring::Spring::new(elapsed, duration),
+                        origins: &self.queue.origins,
+                    };
+                    self.queue.origins =
+                        frame.interrupt(&self.queue.trees[0].0, &self.queue.trees[1].0);
+                } else {
+                    self.queue.origins.clear();
+                }
                 let _ = self.queue.animation_start.take();
                 let _ = self.queue.trees.pop_front();
                 ready_trees -= 1;
@@ -2437,7 +2500,7 @@ impl TilingLayout {
             *duration = other_duration
                 .map(|other| other.max(*duration))
                 .unwrap_or(*duration);
-            self.queue.animation_start = Some(Instant::now());
+            self.queue.animation_start = Some(now);
         }
 
         clients
@@ -3910,6 +3973,7 @@ impl TilingLayout {
     pub fn render<R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         seat: Option<&Seat<State>>,
         focused: Option<&CosmicMapped>,
         non_exclusive_zone: Rectangle<i32, Local>,
@@ -3942,21 +4006,17 @@ impl TilingLayout {
             .is_some()
             .then(|| &self.queue.trees.front().unwrap().0);
 
-        let percentage = if let Some(animation_start) = self.queue.animation_start {
-            if *duration == Duration::ZERO {
-                1.0
-            } else {
-                let now = Instant::now();
-                let total = duration.as_millis() as f32;
-                let since = now.duration_since(animation_start).as_millis() as f32;
-                let percentage = since / total;
-                debug_assert!(!percentage.is_nan());
-                debug_assert!(!percentage.is_infinite());
-                ease(EaseInOutCubic, 0.0, 1.0, percentage)
-            }
-        } else {
-            1.0
-        };
+        let elapsed = self.queue.animation_start.map_or(*duration, |start| {
+            frame_time.saturating_duration_since(start)
+        });
+        let percentage = layout_progress(elapsed, *duration);
+        let reflow = (elapsed < *duration
+            && matches!(*duration, ANIMATION_DURATION | CLOSE_REFLOW)
+            && matches!(overview.0, OverviewMode::None))
+        .then(|| spring::Frame {
+            spring: spring::Spring::new(elapsed, *duration),
+            origins: &self.queue.origins,
+        });
         let draw_groups = overview.0.alpha();
 
         let is_overview = !matches!(overview.0, OverviewMode::None);
@@ -3996,6 +4056,7 @@ impl TilingLayout {
 
             // all old windows we want to fade out
             render_old_tree_windows(
+                &self.output,
                 reference_tree,
                 target_tree,
                 renderer,
@@ -4037,6 +4098,9 @@ impl TilingLayout {
 
         // all alive windows
         render_new_tree_windows(
+            &self.focus_fade,
+            frame_time,
+            reflow,
             target_tree,
             reference_tree,
             renderer,
@@ -4079,6 +4143,7 @@ impl TilingLayout {
     pub fn render_popups<R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         seat: Option<&Seat<State>>,
         non_exclusive_zone: Rectangle<i32, Local>,
         overview: (OverviewMode, Option<(SwapIndicator, Option<&Tree<Data>>)>),
@@ -4108,13 +4173,17 @@ impl TilingLayout {
             .is_some()
             .then(|| &self.queue.trees.front().unwrap().0);
 
-        let percentage = if let Some(animation_start) = self.queue.animation_start {
-            let percentage = Instant::now().duration_since(animation_start).as_millis() as f32
-                / duration.as_millis() as f32;
-            ease(EaseInOutCubic, 0.0, 1.0, percentage)
-        } else {
-            1.0
-        };
+        let elapsed = self.queue.animation_start.map_or(*duration, |start| {
+            frame_time.saturating_duration_since(start)
+        });
+        let percentage = layout_progress(elapsed, *duration);
+        let reflow = (elapsed < *duration
+            && matches!(*duration, ANIMATION_DURATION | CLOSE_REFLOW)
+            && matches!(overview.0, OverviewMode::None))
+        .then(|| spring::Frame {
+            spring: spring::Spring::new(elapsed, *duration),
+            origins: &self.queue.origins,
+        });
         let draw_groups = overview.0.alpha();
 
         let is_mouse_tiling = (matches!(
@@ -4191,6 +4260,7 @@ impl TilingLayout {
 
         // all alive windows
         render_new_tree_popups(
+            reflow,
             target_tree,
             reference_tree,
             renderer,
@@ -4908,6 +4978,7 @@ fn render_old_tree_popups<R>(
 }
 
 fn render_old_tree_windows<R>(
+    output: &Output,
     reference_tree: &Tree<Data>,
     target_tree: &Tree<Data>,
     renderer: &mut R,
@@ -4964,7 +5035,17 @@ fn render_old_tree_windows<R>(
         output_scale,
         percentage,
         is_swap_mode,
-        |mapped, elem_geometry, geo, alpha, is_minimizing| {
+        |mapped, elem_geometry, geo, alpha, flight| {
+            if let Some((window, icon)) = flight
+                && !is_swap_mode
+                && let Some(lamp) = crate::shell::transition::genie::render(
+                    renderer, mapped, window, icon, percentage, output, 1.,
+                )
+            {
+                push(CosmicMappedRenderElement::Genie(lamp));
+                return;
+            }
+            let is_minimizing = flight.is_some();
             let radius = mapped.corner_radius(geo.size.as_logical(), indicator_thickness);
             if is_minimizing && indicator_thickness > 0 {
                 push(CosmicMappedRenderElement::FocusIndicator(
@@ -5027,7 +5108,13 @@ fn render_old_tree(
     output_scale: f64,
     percentage: f32,
     is_swap_mode: bool,
-    mut processor: impl FnMut(&CosmicMapped, Rectangle<i32, Physical>, Rectangle<i32, Local>, f32, bool),
+    mut processor: impl FnMut(
+        &CosmicMapped,
+        Rectangle<i32, Physical>,
+        Rectangle<i32, Local>,
+        f32,
+        Option<(Rectangle<i32, Local>, Rectangle<i32, Local>)>,
+    ),
 ) {
     if let Some(root) = reference_tree.root_node_id() {
         let geometries = geometries.unwrap_or_default();
@@ -5096,12 +5183,19 @@ fn render_old_tree(
 
                 let elem_geometry = mapped.geometry().to_physical_precise_round(output_scale);
 
-                processor(mapped, elem_geometry, geo, alpha, minimize_geo.is_some())
+                processor(
+                    mapped,
+                    elem_geometry,
+                    geo,
+                    alpha,
+                    minimize_geo.map(|icon| (*original_geo, icon)),
+                )
             });
     }
 }
 
 fn render_new_tree_popups<R>(
+    reflow: Option<spring::Frame<'_>>,
     target_tree: &Tree<Data>,
     reference_tree: Option<&Tree<Data>>,
     renderer: &mut R,
@@ -5130,6 +5224,7 @@ fn render_new_tree_popups<R>(
     let swap_tree = swap_tree.flatten().filter(|_| is_active_output);
 
     render_new_tree(
+        reflow,
         target_tree,
         reference_tree,
         geometries,
@@ -5155,7 +5250,119 @@ fn render_new_tree_popups<R>(
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileMotion {
+    Still,
+    Reflow,
+    OpenOrRestore,
+}
+
+// A client may have committed the final, smaller buffer before the animated
+// edge arrives. Cover only the uncovered strips, never transparent content.
+fn resize_edges(
+    tile: Rectangle<i32, Local>,
+    client: Size<i32, Logical>,
+) -> [(Usage, Rectangle<i32, Local>); 2] {
+    let w = client.w.clamp(0, tile.size.w.max(0));
+    let h = client.h.clamp(0, tile.size.h.max(0));
+    [
+        (
+            Usage::ResizeRight,
+            Rectangle::new(
+                (tile.loc.x + w, tile.loc.y).into(),
+                (tile.size.w - w, tile.size.h).into(),
+            ),
+        ),
+        (
+            Usage::ResizeBottom,
+            Rectangle::new(
+                (tile.loc.x, tile.loc.y + h).into(),
+                (w, tile.size.h - h).into(),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn resize_edges_cover_only_missing_pixels() {
+    let tile = Rectangle::new((-50, 5).into(), (100, 80).into());
+    let [(_, right), (_, bottom)] = resize_edges(tile, (70, 60).into());
+    assert_eq!(right, Rectangle::new((20, 5).into(), (30, 80).into()));
+    assert_eq!(bottom, Rectangle::new((-50, 65).into(), (70, 20).into()));
+    assert!(
+        resize_edges(tile, (150, 90).into())
+            .iter()
+            .all(|(_, r)| r.size.is_empty())
+    );
+}
+
+// Keep only node IDs so a fading outline cannot extend a window lifetime.
+#[derive(Debug)]
+struct FocusFade<T> {
+    current: Option<T>,
+    previous: Option<(T, Instant, f32)>,
+}
+impl<T> Default for FocusFade<T> {
+    fn default() -> Self {
+        Self {
+            current: None,
+            previous: None,
+        }
+    }
+}
+
+impl<T: Clone + Eq> FocusFade<T> {
+    fn running(&self, now: Instant) -> bool {
+        // Bound redraws even if the workspace was hidden during the fade.
+        self.previous.as_ref().is_some_and(|(_, start, _)| {
+            now.saturating_duration_since(*start) < Duration::from_millis(150)
+        })
+    }
+
+    fn sample(&mut self, next: Option<T>, now: Instant) -> (Option<T>, f32) {
+        let residual = self.previous.as_ref().map_or(0., |(_, start, initial)| {
+            let t = (now.saturating_duration_since(*start).as_secs_f32() / 0.1).min(1.);
+            initial * (1. - t * t * (3. - 2. * t))
+        });
+        if next != self.current {
+            self.previous = self
+                .current
+                .take()
+                .zip(next.as_ref())
+                .map(|(old, _)| (old, now, 1. - residual));
+            self.current = next;
+        }
+        let alpha =
+            self.previous.as_ref().map_or(
+                0.,
+                |(_, start, initial)| if *start == now { *initial } else { residual },
+            );
+        if alpha <= 0. {
+            self.previous = None;
+        }
+        (self.previous.as_ref().map(|(id, _, _)| id.clone()), alpha)
+    }
+}
+
+#[test]
+fn focus_reversal_keeps_brightness_and_stops() {
+    let mut fade = FocusFade::default();
+    let at = Instant::now();
+    assert_eq!(fade.sample(Some(1), at), (None, 0.));
+    assert_eq!(fade.sample(Some(2), at), (Some(1), 1.));
+    let mid = at + Duration::from_millis(40);
+    let a = fade.sample(Some(2), mid).1;
+    assert!((a - 0.648).abs() < 0.001);
+    assert_eq!(fade.sample(Some(1), mid), (Some(2), 1. - a));
+    let end = mid + Duration::from_millis(100);
+    assert_eq!(fade.sample(Some(1), end), (None, 0.));
+    assert!(!fade.running(end));
+}
+
 fn render_new_tree_windows<R>(
+    focus_fade: &std::sync::Mutex<FocusFade<NodeId>>,
+    frame_time: Instant,
+    reflow: Option<spring::Frame<'_>>,
     target_tree: &Tree<Data>,
     reference_tree: Option<&Tree<Data>>,
     renderer: &mut R,
@@ -5196,6 +5403,26 @@ fn render_new_tree_windows<R>(
                 .filter(|node| node.data().is_mapped(Some(mapped)))
                 .map(|_| node_id)
         }),
+    };
+    let (previous_focus, previous_alpha) = if seat.is_some() {
+        let mut fade = focus_fade.lock().unwrap();
+        let eligible = !is_overview && swap_desc.is_none() && indicator_thickness > 0;
+        let mapped = |id: &NodeId| {
+            target_tree
+                .get(id)
+                .is_ok_and(|n| matches!(n.data(), Data::Mapped { .. }))
+        };
+        if !eligible
+            || !focused.as_ref().is_some_and(mapped)
+            || !fade.current.as_ref().is_some_and(mapped)
+            || fade.previous.as_ref().is_some_and(|(id, _, _)| !mapped(id))
+        {
+            fade.previous = None;
+            fade.current = focused.clone();
+        }
+        fade.sample(focused.clone(), frame_time)
+    } else {
+        (None, 0.)
     };
     let focused_geo = if let Some(focused) = focused.as_ref() {
         geometries
@@ -5332,6 +5559,7 @@ fn render_new_tree_windows<R>(
 
     // render actual tree nodes
     render_new_tree(
+        reflow,
         target_tree,
         reference_tree,
         geometries,
@@ -5339,8 +5567,31 @@ fn render_new_tree_windows<R>(
         percentage,
         swap_tree,
         swap_desc.as_ref(),
-        |node_id, data, geo, original_geo, alpha, animating| {
+        |node_id, data, geo, original_geo, alpha, motion| {
+            if !is_overview
+                && swap_desc.is_none()
+                && motion == TileMotion::OpenOrRestore
+                && let Data::Mapped {
+                    mapped,
+                    minimize_rect: Some(icon),
+                    ..
+                } = data
+                && let Some(lamp) = crate::shell::transition::genie::render(
+                    renderer,
+                    mapped,
+                    *original_geo,
+                    *icon,
+                    1. - percentage,
+                    output,
+                    1.,
+                )
+            {
+                push(CosmicMappedRenderElement::Genie(lamp));
+                return;
+            }
+            let animating = motion != TileMotion::Still;
             if swap_desc.as_ref().map(|desc| &desc.node) == Some(&node_id)
+                || previous_focus.as_ref() == Some(&node_id)
                 || focused.as_ref() == Some(&node_id)
             {
                 if indicator_thickness > 0 || data.is_group() {
@@ -5411,7 +5662,12 @@ fn render_new_tree_windows<R>(
                                     indicator_thickness
                                 },
                                 radius,
-                                alpha,
+                                alpha
+                                    * if previous_focus.as_ref() == Some(&node_id) {
+                                        previous_alpha
+                                    } else {
+                                        1. - previous_alpha
+                                    },
                                 output_scale,
                                 [window_hint.red, window_hint.green, window_hint.blue],
                             ),
@@ -5488,8 +5744,7 @@ fn render_new_tree_windows<R>(
                 } else {
                     Some(geo.size.as_logical())
                 };
-                // While animating, the window is stretched from its current size to `geo`, so the
-                // shadow must fill `geo` too.
+                // The shadow follows the animated boundary independently of the client buffer.
                 let shadow_scale = if animating && !is_overview {
                     let current = geo.size.as_logical().to_f64() / mapped.geometry().size.to_f64();
                     current.x.max(current.y)
@@ -5508,12 +5763,13 @@ fn render_new_tree_windows<R>(
 
                 let (behavior, align) = if is_overview {
                     (ConstrainScaleBehavior::Fit, ConstrainAlign::CENTER)
-                } else if animating {
+                } else if motion == TileMotion::OpenOrRestore {
                     (ConstrainScaleBehavior::Stretch, ConstrainAlign::TOP_LEFT)
                 } else {
                     (ConstrainScaleBehavior::CutOff, ConstrainAlign::TOP_LEFT)
                 };
 
+                // Reflow uses CutOff at unit scale. Only the clip and origin move.
                 let map_elem = |element| match element {
                     CosmicMappedRenderElement::Stack(elem) => constrain_render_elements(
                         std::iter::once(elem),
@@ -5577,6 +5833,27 @@ fn render_new_tree_windows<R>(
                         }
                     },
                 );
+
+                if motion == TileMotion::Reflow && !is_overview {
+                    let client = mapped.geometry().size;
+                    if client.w < geo.size.w || client.h < geo.size.h {
+                        let (r, g, b, _) = theme.bg_color().into_components();
+                        for (usage, edge) in resize_edges(geo, client) {
+                            if !edge.size.is_empty() {
+                                lower_elements.push(CosmicMappedRenderElement::Overlay(
+                                    BackdropShader::element(
+                                        renderer,
+                                        Key::Window(usage, mapped.key()),
+                                        edge,
+                                        0.,
+                                        alpha,
+                                        [r, g, b],
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 if swap_desc
                     .as_ref()
@@ -5650,6 +5927,7 @@ fn render_new_tree_windows<R>(
 }
 
 fn render_new_tree(
+    reflow: Option<spring::Frame<'_>>,
     target_tree: &Tree<Data>,
     reference_tree: Option<&Tree<Data>>,
     geometries: Option<HashMap<NodeId, Rectangle<i32, Local>>>,
@@ -5657,7 +5935,14 @@ fn render_new_tree(
     percentage: f32,
     swap_tree: Option<&Tree<Data>>,
     swap_desc: Option<&NodeDesc>,
-    mut processor: impl FnMut(NodeId, &Data, Rectangle<i32, Local>, &Rectangle<i32, Local>, f32, bool),
+    mut processor: impl FnMut(
+        NodeId,
+        &Data,
+        Rectangle<i32, Local>,
+        &Rectangle<i32, Local>,
+        f32,
+        TileMotion,
+    ),
 ) {
     let old_geometries = old_geometries.unwrap_or_default();
     let geometries = geometries.unwrap_or_default();
@@ -5750,22 +6035,59 @@ fn render_new_tree(
                 })
                 .unwrap_or(*original_geo);
 
-            let (geo, alpha, animating) = if let Some((old_geo, alpha)) = old_geo.filter(|_| {
+            let (geo, alpha, motion) = if let Some((old_geo, alpha)) = old_geo.filter(|_| {
                 swap_desc.is_none_or(|desc| desc.node != node_id && desc.stack_window.is_none())
             }) {
-                (
-                    ease(
-                        Linear, // `percentage` is already eased using a function
+                let restore = matches!(
+                    data,
+                    Data::Mapped {
+                        minimize_rect: Some(_),
+                        ..
+                    }
+                );
+                if let Some(frame) =
+                    reflow.filter(|_| !restore && swap_desc.is_none() && scaled_geo.is_none())
+                {
+                    let current = frame.geometry(&node_id, old_geo, new_geo);
+                    (
+                        current,
+                        alpha,
+                        if current == new_geo && old_geo == new_geo {
+                            TileMotion::Still
+                        } else {
+                            TileMotion::Reflow
+                        },
+                    )
+                } else {
+                    let current = ease(
+                        Linear,
                         EaseRectangle(old_geo),
                         EaseRectangle(new_geo),
                         percentage,
                     )
-                    .unwrap(),
-                    alpha,
-                    old_geo != new_geo,
-                )
+                    .unwrap();
+                    (
+                        current,
+                        alpha,
+                        if old_geo == new_geo {
+                            TileMotion::Still
+                        } else if restore {
+                            TileMotion::OpenOrRestore
+                        } else {
+                            TileMotion::Reflow
+                        },
+                    )
+                }
             } else {
-                (new_geo, percentage, false)
+                if matches!(data, Data::Mapped { .. }) && percentage < 1.0 && scaled_geo.is_none() {
+                    (
+                        crate::shell::transition::inset(new_geo, percentage),
+                        percentage,
+                        TileMotion::OpenOrRestore,
+                    )
+                } else {
+                    (new_geo, percentage, TileMotion::Still)
+                }
             };
 
             if let Data::Mapped { mapped, .. } = data
@@ -5773,7 +6095,7 @@ fn render_new_tree(
             {
                 return;
             }
-            processor(node_id, data, geo, original_geo, alpha, animating)
+            processor(node_id, data, geo, original_geo, alpha, motion)
         });
 }
 

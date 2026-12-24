@@ -52,8 +52,8 @@ use crate::{
 mod grabs;
 pub use self::grabs::*;
 
-pub const ANIMATION_DURATION: Duration = Duration::from_millis(200);
-pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
+pub const ANIMATION_DURATION: Duration = Duration::from_millis(180);
+pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(380);
 const SHAKE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
 const SHAKE_AMPLITUDE: f32 = 10.0;
 
@@ -71,6 +71,10 @@ pub struct FloatingLayout {
 
 #[derive(Debug)]
 enum Animation {
+    Open {
+        start: Instant,
+        geometry: Rectangle<i32, Local>,
+    },
     Tiled {
         start: Instant,
         previous_geometry: Rectangle<i32, Local>,
@@ -94,7 +98,7 @@ enum Animation {
 impl Animation {
     fn start(&self) -> &Instant {
         match self {
-            Animation::Tiled { start, .. } => start,
+            Animation::Open { start, .. } | Animation::Tiled { start, .. } => start,
             Animation::Minimize { start, .. } => start,
             Animation::Unminimize { start, .. } => start,
             Animation::Shake { start, .. } => start,
@@ -103,32 +107,34 @@ impl Animation {
 
     fn duration(&self) -> Duration {
         match self {
-            Animation::Tiled { .. } => ANIMATION_DURATION,
-            Animation::Minimize { .. } | Animation::Unminimize { .. } => {
-                MINIMIZE_ANIMATION_DURATION
-            }
+            Animation::Open { .. } | Animation::Tiled { .. } => ANIMATION_DURATION,
+            Animation::Minimize { .. } => MINIMIZE_ANIMATION_DURATION,
+            Animation::Unminimize { .. } => Duration::from_millis(340),
             Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
         }
     }
 
-    fn progress(&self) -> f32 {
+    fn progress(&self, frame_time: Instant) -> f32 {
         let duration = self.duration();
-        Instant::now()
-            .duration_since(*self.start())
+        frame_time
+            .saturating_duration_since(*self.start())
             .min(duration)
             .as_secs_f32()
             / duration.as_secs_f32()
     }
 
-    fn eased_progress(&self) -> f32 {
-        ease(EaseInOutCubic, 0.0, 1.0, self.progress())
+    fn eased_progress(&self, frame_time: Instant) -> f32 {
+        ease(EaseInOutCubic, 0.0, 1.0, self.progress(frame_time))
     }
 
-    fn alpha(&self) -> f32 {
+    fn alpha(&self, frame_time: Instant) -> f32 {
         match self {
+            Animation::Open { .. } => self.eased_progress(frame_time),
             Animation::Tiled { .. } | Animation::Shake { .. } => 1.0,
-            Animation::Minimize { .. } => super::minimize_alpha(self.eased_progress()),
-            Animation::Unminimize { .. } => super::unminimize_alpha(self.eased_progress()),
+            Animation::Minimize { .. } => super::minimize_alpha(self.eased_progress(frame_time)),
+            Animation::Unminimize { .. } => {
+                super::unminimize_alpha(self.eased_progress(frame_time))
+            }
         }
     }
 
@@ -143,20 +149,27 @@ impl Animation {
             Animation::Unminimize {
                 previous_geometry, ..
             } => previous_geometry,
-            Animation::Shake { geometry, .. } => geometry,
+            Animation::Open { geometry, .. } | Animation::Shake { geometry, .. } => geometry,
         }
     }
 
     fn geometry(
         &self,
+        frame_time: Instant,
         output_geometry: Rectangle<i32, Logical>,
         current_geometry: Rectangle<i32, Local>,
         tiled_state: Option<&TiledCorners>,
         gaps: (i32, i32),
     ) -> Rectangle<i32, Local> {
         let target_rect = match self {
+            Animation::Open { .. } => {
+                return crate::shell::transition::inset(
+                    current_geometry,
+                    self.eased_progress(frame_time),
+                );
+            }
             Animation::Shake { geometry, .. } => {
-                let progress = self.progress();
+                let progress = self.progress(frame_time);
                 let envelope: f32 = ease(EaseOutCubic, 1.0, 0.0, progress);
                 let offset =
                     (SHAKE_AMPLITUDE * envelope * (progress * 3.0 * std::f32::consts::TAU).sin())
@@ -188,7 +201,7 @@ impl Animation {
             Linear, // The progress is already eased using a function
             EaseRectangle(previous_rect),
             EaseRectangle(target_rect),
-            self.eased_progress(),
+            self.eased_progress(frame_time),
         )
         .unwrap()
     }
@@ -409,7 +422,8 @@ impl FloatingLayout {
                     } => {
                         *target_geometry = geometry;
                     }
-                    Animation::Minimize { .. }
+                    Animation::Open { .. }
+                    | Animation::Minimize { .. }
                     | Animation::Tiled { .. }
                     | Animation::Shake { .. } => {}
                 }
@@ -665,6 +679,18 @@ impl FloatingLayout {
         }
         self.space.map_element(mapped, position.as_logical(), false);
         self.space.refresh();
+    }
+
+    pub(crate) fn animate_open(&mut self, mapped: &CosmicMapped) {
+        if let Some(geometry) = self.space.element_geometry(mapped) {
+            self.animations.insert(
+                mapped.clone(),
+                Animation::Open {
+                    start: Instant::now(),
+                    geometry: geometry.as_local(),
+                },
+            );
+        }
     }
 
     pub fn remap_minimized(
@@ -1223,6 +1249,7 @@ impl FloatingLayout {
                     .unwrap();
                 let start_rectangle = if let Some(anim) = self.animations.remove(element) {
                     anim.geometry(
+                        Instant::now(),
                         output_geometry,
                         current_geometry,
                         tiled_state.as_ref(),
@@ -1511,6 +1538,7 @@ impl FloatingLayout {
     pub fn render_popups<R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         alpha: f32,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
@@ -1534,7 +1562,7 @@ impl FloatingLayout {
             let (geometry, alpha) = self
                 .animations
                 .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
+                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha(frame_time)))
                 .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
 
             let render_location = geometry.loc - elem.geometry().loc.as_local();
@@ -1555,6 +1583,7 @@ impl FloatingLayout {
     pub fn render<R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         focused: Option<&CosmicMapped>,
         mut resize_indicator: Option<(ResizeMode, ResizeIndicator)>,
         indicator_thickness: u8,
@@ -1584,16 +1613,48 @@ impl FloatingLayout {
             .map(|(elem, _)| elem)
             .chain(self.space.elements().rev())
         {
+            if let Some(anim) = self.animations.get(elem) {
+                let flight = match anim {
+                    Animation::Minimize {
+                        previous_geometry,
+                        target_geometry,
+                        ..
+                    } => Some((
+                        *previous_geometry,
+                        *target_geometry,
+                        anim.progress(frame_time),
+                    )),
+                    Animation::Unminimize {
+                        previous_geometry,
+                        target_geometry,
+                        ..
+                    } => Some((
+                        *target_geometry,
+                        *previous_geometry,
+                        1. - anim.progress(frame_time),
+                    )),
+                    _ => None,
+                };
+                if let Some((window, icon, t)) = flight
+                    && let Some(lamp) = crate::shell::transition::genie::render(
+                        renderer, elem, window, icon, t, output, alpha,
+                    )
+                {
+                    push(CosmicMappedRenderElement::Genie(lamp));
+                    continue;
+                }
+            }
             let (mut geometry, alpha) = self
                 .animations
                 .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
+                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha(frame_time)))
                 .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
             let render_location = geometry.loc - elem.geometry().loc.as_local();
 
             let maybe_map = if let Some(anim) = self.animations.get(elem) {
                 let original_geo = anim.previous_geometry();
                 geometry = anim.geometry(
+                    frame_time,
                     output_geometry,
                     self.space
                         .element_geometry(elem)

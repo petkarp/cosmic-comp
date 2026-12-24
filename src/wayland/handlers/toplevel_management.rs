@@ -297,6 +297,12 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
         })
         .unwrap_or_else(|| {
             let output_size = output.geometry().size;
+            if crate::shell::transition::genie::enabled() {
+                return Rectangle::new(
+                    ((output_size.w - 48) / 2, output_size.h - 48).into(),
+                    (48, 48).into(),
+                );
+            }
             Rectangle::new(
                 Point::from((
                     (output_size.w / 2) - 100,

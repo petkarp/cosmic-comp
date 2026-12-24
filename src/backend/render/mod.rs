@@ -136,6 +136,8 @@ pub struct IndicatorShader(pub GlesPixelProgram);
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Usage {
+    ResizeRight,
+    ResizeBottom,
     OverviewBackdrop,
     Overlay,
     MoveGrabIndicator,
@@ -404,6 +406,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         }
     }
 
+    crate::shell::transition::genie::init(renderer);
     let outline_shader = renderer.compile_custom_pixel_shader(
         OUTLINE_SHADER,
         &[
@@ -738,6 +741,8 @@ where
     CosmicMappedRenderElement<R>: RenderElement<R>,
     WorkspaceRenderElement<R>: RenderElement<R>,
 {
+    // Use one clock sample for all workspace passes on this output.
+    let frame_time = Instant::now();
     let mut elements = Vec::<CosmicElement<R>>::new();
 
     let shell_ref = shell.read();
@@ -969,7 +974,7 @@ where
             Stage::StickyPopups(layout) => {
                 let alpha = overview.0.floating_alpha();
 
-                layout.render_popups(renderer, alpha, scanout_node, &mut |elem| {
+                layout.render_popups(renderer, frame_time, alpha, scanout_node, &mut |elem| {
                     if let Some(elem) = crop_to_output(elem.into()) {
                         elements.push(elem.into())
                     }
@@ -984,6 +989,7 @@ where
 
                 layout.render(
                     renderer,
+                    frame_time,
                     current_focus.as_ref().and_then(|stack| {
                         stack.last().and_then(|t| match t {
                             FocusTarget::Window(w) => Some(w),
@@ -1005,6 +1011,7 @@ where
             Stage::WorkspacePopups { workspace, offset } => {
                 workspace.render_popups(
                     renderer,
+                    frame_time,
                     last_active_seat,
                     !move_active && is_active_space,
                     overview.clone(),
@@ -1026,6 +1033,7 @@ where
             Stage::Workspace { workspace, offset } => {
                 workspace.render(
                     renderer,
+                    frame_time,
                     last_active_seat,
                     !move_active && is_active_space,
                     overview.clone(),

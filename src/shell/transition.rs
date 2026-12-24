@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Window motion. Retain the already-imported client textures, never pixels
+//! copied from the output (which could contain unrelated windows).
+pub(crate) mod genie;
+use crate::backend::render::{element::AsGlowRenderer, wayland::SurfaceRenderElement};
+use smithay::backend::{
+    allocator::Fourcc,
+    renderer::{Bind, Color32F, Frame, Offscreen, Renderer, gles::GlesError, glow::GlowRenderer},
+};
+use smithay::{
+    backend::renderer::{
+        ContextId, Texture,
+        element::{
+            Element, Id, Kind, surface::WaylandSurfaceTexture, texture::TextureRenderElement,
+        },
+        gles::GlesTexture,
+        utils::Buffer,
+    },
+    utils::{Physical, Rectangle, Scale, Transform},
+};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const TILE_CLOSE: Duration = Duration::from_millis(180);
+const CLOSE: Duration = Duration::from_millis(140);
+
+pub(super) fn inset<C>(mut rect: Rectangle<i32, C>, progress: f32) -> Rectangle<i32, C> {
+    let fraction = 0.03 * (1.0 - progress.clamp(0., 1.));
+    let x = (rect.size.w as f32 * fraction).round() as i32;
+    let y = (rect.size.h as f32 * fraction).round() as i32;
+    rect.loc.x += x;
+    rect.loc.y += y;
+    rect.size.w -= 2 * x;
+    rect.size.h -= 2 * y;
+    rect
+}
+
+#[derive(Debug)]
+struct Part {
+    id: Id,
+    context: ContextId<GlesTexture>,
+    texture: GlesTexture,
+    // Keep imported storage valid until the last frame using it retires.
+    _buffer: Option<Buffer>,
+    rect: Rectangle<i32, Physical>,
+    src: Rectangle<f64, smithay::utils::Buffer>,
+    transform: Transform,
+    alpha: f32,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Preview {
+    parts: Vec<Part>,
+    scale: f64,
+}
+
+impl Preview {
+    pub(super) fn reset(&mut self, scale: f64) {
+        self.parts.clear();
+        self.scale = scale;
+    }
+
+    pub(super) fn record<R: AsGlowRenderer>(
+        &mut self,
+        context: &ContextId<GlesTexture>,
+        elem: &SurfaceRenderElement<R>,
+    ) where
+        R::TextureId: Send + 'static,
+    {
+        let surface = match elem {
+            SurfaceRenderElement::Wayland(w) => w,
+            SurfaceRenderElement::Clipped(w) => &w.inner,
+            _ => return,
+        };
+        let WaylandSurfaceTexture::Texture(tex) = surface.texture() else {
+            return;
+        };
+        let Some(texture) = R::tex_to_gl(context, tex) else {
+            return;
+        };
+        self.parts.push(Part {
+            id: surface.id().clone(),
+            context: context.clone(),
+            texture,
+            _buffer: Some(surface.buffer().clone()),
+            rect: surface.geometry(self.scale.into()),
+            src: surface.src(),
+            transform: surface.transform(),
+            alpha: surface.alpha(),
+        });
+    }
+
+    fn snapshot(
+        &self,
+        renderer: &mut GlowRenderer,
+        bounds: Rectangle<i32, Physical>,
+    ) -> Result<Part, GlesError> {
+        let size = bounds.size;
+        let mut texture: GlesTexture =
+            renderer.create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())?;
+        {
+            let mut fb = renderer.bind(&mut texture)?;
+            let mut frame = renderer.render(&mut fb, size, Transform::Normal)?;
+            frame.clear(Color32F::new(0., 0., 0., 0.), &[Rectangle::from_size(size)])?;
+            // Elements arrive front to back. Composite client parts only, with
+            // their original viewport crops, before applying a single fade.
+            for part in self.parts.iter().rev() {
+                let mut dst = part.rect;
+                dst.loc -= bounds.loc;
+                frame.render_texture_from_to(
+                    &part.texture,
+                    part.src,
+                    dst,
+                    &[Rectangle::from_size(dst.size)],
+                    &[],
+                    part.transform,
+                    part.alpha,
+                )?;
+            }
+            let _sync = frame.finish()?;
+        }
+        Ok(Part {
+            id: Id::new(),
+            context: renderer.context_id(),
+            _buffer: None,
+            rect: bounds,
+            src: Rectangle::from_size(texture.size().to_f64()),
+            transform: Transform::Normal,
+            alpha: 1.,
+            texture,
+        })
+    }
+
+    pub(super) fn close(mut self, tiled: bool) -> Option<Closing> {
+        let bounds = self
+            .parts
+            .iter()
+            .map(|p| p.rect)
+            .reduce(|a, b| a.merge(b))?;
+        for p in &mut self.parts {
+            p.id = Id::new();
+        }
+        Some(Closing {
+            start: Instant::now(),
+            bounds,
+            tiled,
+            preview: Mutex::new((self, tiled)),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Closing {
+    start: Instant,
+    bounds: Rectangle<i32, Physical>,
+    tiled: bool,
+    preview: Mutex<(Preview, bool)>,
+}
+impl Closing {
+    pub(super) fn running(&self) -> bool {
+        self.start.elapsed() < self.duration()
+    }
+    fn duration(&self) -> Duration {
+        if self.tiled { TILE_CLOSE } else { CLOSE }
+    }
+    pub(super) fn draw(
+        &self,
+        frame_time: Instant,
+        renderer: &mut GlowRenderer,
+        scale: f64,
+        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
+    ) {
+        let t = frame_time
+            .saturating_duration_since(self.start)
+            .as_secs_f64()
+            / self.duration().as_secs_f64();
+        if t >= 1. {
+            return;
+        }
+        let context = renderer.context_id();
+        let mut state = self.preview.lock().unwrap();
+        let (preview, pending) = &mut *state;
+        if preview.scale != scale || preview.parts.iter().any(|p| p.context != context) {
+            return;
+        }
+        if *pending {
+            *pending = false;
+            // Allocate once on the owning render thread. Oversized or failed
+            // allocations fall back to the original imported textures.
+            let size = self.bounds.size;
+            if size.w > 0 && size.h > 0 && i64::from(size.w) * i64::from(size.h) <= 4096 * 2160 {
+                match preview.snapshot(renderer, self.bounds) {
+                    Ok(part) => {
+                        preview.parts.clear();
+                        preview.parts.push(part);
+                    }
+                    Err(err) => tracing::debug!(?err, "Using imported textures for tile close"),
+                }
+            }
+        }
+        let (factor, opacity) = close_motion(t, self.tiled);
+        let center = self.bounds.loc.to_f64() + self.bounds.size.to_f64().to_point().downscale(2.);
+        for p in &preview.parts {
+            let location = center + (p.rect.loc.to_f64() - center).upscale(factor);
+            let size = p
+                .rect
+                .size
+                .to_f64()
+                .to_logical(Scale::from(scale))
+                .upscale(factor)
+                .to_i32_round();
+            if size.w < 1 || size.h < 1 {
+                continue;
+            }
+            push(TextureRenderElement::from_static_texture(
+                p.id.clone(),
+                context.clone(),
+                location,
+                p.texture.clone(),
+                1,
+                p.transform,
+                Some(p.alpha * opacity as f32),
+                Some(
+                    p.src
+                        .to_logical(1., p.transform, &p.texture.size().to_f64()),
+                ),
+                Some(size),
+                None,
+                Kind::Unspecified,
+            ));
+        }
+    }
+}
+
+#[test]
+fn window_opens_from_center() {
+    let a = Rectangle::<i32, Physical>::new((-200, 40).into(), (1000, 600).into());
+    assert_eq!(
+        inset(a, 0.),
+        Rectangle::new((-170, 58).into(), (940, 564).into())
+    );
+    assert_eq!(inset(a, 1.), a);
+}
+
+fn close_motion(t: f64, tiled: bool) -> (f64, f64) {
+    let smooth = |x: f64| x * x * (3. - 2. * x);
+    if tiled {
+        // Keep the tile readable during the first part of the shrink.
+        (
+            1. - 0.10 * smooth(t),
+            1. - smooth(((t - 0.15) / 0.85).clamp(0., 1.)),
+        )
+    } else {
+        (1. - 0.06 * smooth(t), 1. - smooth(t))
+    }
+}
+
+#[test]
+fn tile_shrinks_before_fading() {
+    assert_eq!(close_motion(0., true), (1., 1.));
+    assert_eq!(close_motion(1., true), (0.9, 0.));
+    assert!(close_motion(0.1, true).0 < 1.);
+    assert_eq!(close_motion(0.1, true).1, 1.);
+    assert!(close_motion(0.5, true).1 > 0.5);
+    assert_eq!(close_motion(0.5, false), (0.97, 0.5));
+}

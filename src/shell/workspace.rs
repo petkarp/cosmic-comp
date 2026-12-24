@@ -117,6 +117,7 @@ pub struct Workspace {
     pub image_copy: ImageCopySessions,
     output_stack: VecDeque<OutputMatch>,
     pub(super) backdrop_id: Id,
+    closing: VecDeque<super::transition::Closing>,
     pub dirty: AtomicBool,
 }
 
@@ -411,6 +412,7 @@ impl Workspace {
                 queue
             },
             backdrop_id: Id::new(),
+            closing: VecDeque::new(),
             dirty: AtomicBool::new(false),
         }
     }
@@ -448,6 +450,7 @@ impl Workspace {
                 queue
             },
             backdrop_id: Id::new(),
+            closing: VecDeque::new(),
             dirty: AtomicBool::new(false),
         }
     }
@@ -545,13 +548,18 @@ impl Workspace {
     }
 
     pub(crate) fn animation_requested(&self, query: crate::shell::AnimationQuery) -> bool {
-        self.tiling_layer.animations_going()
+        !self.closing.is_empty()
+            || self.tiling_layer.animations_going()
             || self.floating_layer.animation_requested(query)
             || self.fullscreen_surfaces.iter().any(|f| f.is_animating())
             || query.dirty(&self.dirty)
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
+        while self.closing.front().is_some_and(|c| !c.running()) {
+            self.closing.pop_front();
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         for f in self.fullscreen_surfaces.iter_mut() {
             if let Some(start) = f.start_at.as_ref() {
                 let duration_since = Instant::now().duration_since(*start);
@@ -692,6 +700,34 @@ impl Workspace {
         };
 
         None
+    }
+
+    // Moves between workspaces use unmap_surface directly and never fade.
+    pub(super) fn close_surface<S>(
+        &mut self,
+        surface: &S,
+    ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        let preview = self
+            .mapped()
+            .find(|m| m.is_window() && &m.active_window() == surface)
+            .map(|m| m.preview.clone());
+        let result = self.unmap_surface(surface)?;
+        let tiled = matches!(result.1, WorkspaceRestoreData::Tiling(_));
+        if tiled {
+            self.tiling_layer.ease_close_reflow();
+        }
+        if let Some(preview) = preview
+            && let Some(animation) = std::mem::take(&mut *preview.lock().unwrap()).close(tiled)
+        {
+            if self.closing.len() >= 8 {
+                self.closing.pop_front();
+            }
+            self.closing.push_back(animation);
+        }
+        Some(result)
     }
 
     pub fn unmap_surface<S>(&mut self, surface: &S) -> Option<(CosmicSurface, WorkspaceRestoreData)>
@@ -1625,6 +1661,7 @@ impl Workspace {
     pub fn render<'a, R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         last_active_seat: &Seat<State>,
         render_focus: bool,
         overview: (OverviewMode, Option<(SwapIndicator, Option<&Tree<Data>>)>),
@@ -1660,7 +1697,7 @@ impl Workspace {
 
                 let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                     (Some(started), _) => {
-                        let duration = Instant::now().duration_since(started).as_secs_f64()
+                        let duration = frame_time.saturating_duration_since(started).as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1674,7 +1711,7 @@ impl Workspace {
                         )
                     }
                     (_, Some(ended)) => {
-                        let duration = Instant::now().duration_since(ended).as_secs_f64()
+                        let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1755,11 +1792,22 @@ impl Workspace {
                 .iter()
                 .all(|f| !f.alive() || f.ended_at.is_some())
         {
+            if !self.closing.is_empty() && matches!(overview.0, OverviewMode::None) {
+                for animation in self.closing.iter().rev() {
+                    animation.draw(
+                        frame_time,
+                        renderer.glow_renderer_mut(),
+                        output_scale,
+                        |texture| push(WorkspaceRenderElement::Backdrop(texture)),
+                    );
+                }
+            }
             // floating surfaces
             let alpha = overview.0.floating_alpha();
 
             self.floating_layer.render(
                 renderer,
+                frame_time,
                 render_focus
                     .then(|| {
                         focused.as_ref().and_then(|target| {
@@ -1781,12 +1829,12 @@ impl Workspace {
 
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, start) => Some(
-                    (Instant::now().duration_since(*start).as_millis() as f64 / 100.0).min(1.0)
-                        as f32,
+                    (frame_time.saturating_duration_since(*start).as_millis() as f64 / 100.0)
+                        .min(1.0) as f32,
                 ),
                 OverviewMode::Active(_) => Some(1.0),
                 OverviewMode::Ended(_, ended) => Some(
-                    1.0 - (Instant::now().duration_since(*ended).as_millis() as f64 / 100.0)
+                    1.0 - (frame_time.saturating_duration_since(*ended).as_millis() as f64 / 100.0)
                         .min(1.0) as f32,
                 ),
                 OverviewMode::None => None,
@@ -1795,6 +1843,7 @@ impl Workspace {
             //tiling surfaces
             self.tiling_layer.render(
                 renderer,
+                frame_time,
                 render_focus.then_some(last_active_seat),
                 render_focus
                     .then(|| {
@@ -1840,6 +1889,7 @@ impl Workspace {
     pub fn render_popups<'a, R>(
         &self,
         renderer: &mut R,
+        frame_time: Instant,
         last_active_seat: &Seat<State>,
         render_focus: bool,
         overview: (OverviewMode, Option<(SwapIndicator, Option<&Tree<Data>>)>),
@@ -1873,7 +1923,7 @@ impl Workspace {
 
             let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                 (Some(started), _) => {
-                    let duration = Instant::now().duration_since(started).as_secs_f64()
+                    let duration = frame_time.saturating_duration_since(started).as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
@@ -1887,7 +1937,7 @@ impl Workspace {
                     )
                 }
                 (_, Some(ended)) => {
-                    let duration = Instant::now().duration_since(ended).as_secs_f64()
+                    let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
@@ -1933,12 +1983,18 @@ impl Workspace {
             // floating surfaces
             let alpha = overview.0.floating_alpha();
 
-            self.floating_layer
-                .render_popups(renderer, alpha, scanout_node, &mut |elem| push(elem.into()));
+            self.floating_layer.render_popups(
+                renderer,
+                frame_time,
+                alpha,
+                scanout_node,
+                &mut |elem| push(elem.into()),
+            );
 
             //tiling surfaces
             self.tiling_layer.render_popups(
                 renderer,
+                frame_time,
                 render_focus.then_some(last_active_seat),
                 zone,
                 overview,

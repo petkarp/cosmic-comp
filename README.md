@@ -1,6 +1,21 @@
 # cosmic-comp
 Compositor for the COSMIC desktop environment
 
+## Minimize animation
+
+This build uses a Genie effect for tiled and floating windows. Minimize
+takes 380 ms and restore takes 340 ms. The window bends toward the
+rectangle reported by the dock on its display, or toward the bottom
+center if no rectangle is available. Maximizing is a separate action.
+
+To use the scale effect, set `COSMIC_MINIMIZE_ANIMATION=scale` in the
+compositor's launch environment before logging in. Unset it to restore
+Genie. Changes take effect when the compositor starts.
+
+The effect uses a snapshot of the window's own surfaces. Windows without
+a compatible preview, including tab stacks, use the scale animation.
+Fullscreen surfaces keep their existing transition.
+
 ## Development
 
 This project uses [just](https://github.com/casey/just) as a command runner.

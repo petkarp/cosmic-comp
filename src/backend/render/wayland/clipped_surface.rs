@@ -36,7 +36,7 @@ impl ClippingShader {
 
 #[derive(Debug)]
 pub struct ClippedSurfaceRenderElement<R: Renderer> {
-    inner: WaylandSurfaceRenderElement<R>,
+    pub(crate) inner: WaylandSurfaceRenderElement<R>,
     program: GlesTexProgram,
     radius: [u8; 4],
     geometry: Rectangle<f64, Logical>,

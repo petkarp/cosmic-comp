@@ -102,6 +102,7 @@ pub mod focus;
 pub mod grabs;
 pub mod layout;
 mod seats;
+pub(crate) mod transition;
 mod workspace;
 pub mod zoom;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface};
@@ -3232,6 +3233,9 @@ impl Shell {
             } else {
                 workspace.floating_layer.map(mapped.clone(), None);
             }
+            if !should_be_maximized && !should_be_minimized && !should_be_sticky {
+                workspace.floating_layer.animate_open(&mapped);
+            }
         } else {
             for mapped in workspace
                 .mapped()
@@ -3389,7 +3393,7 @@ impl Shell {
             } else if let Some((surface, _)) = set
                 .workspaces
                 .iter_mut()
-                .find_map(|w| w.unmap_surface(surface))
+                .find_map(|w| w.close_surface(surface))
             {
                 Some(surface)
             } else {
