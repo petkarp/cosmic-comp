@@ -79,6 +79,7 @@ enum Animation {
         geometry: Rectangle<i32, Local>,
     },
     Tiled {
+        restore_target: Option<Rectangle<i32, Local>>,
         start: Instant,
         previous_geometry: Rectangle<i32, Local>,
     },
@@ -395,6 +396,35 @@ impl FloatingLayout {
         self.map_anchored(mapped, None, None, None, Some(anchor))
     }
 
+    pub fn restore_floating(&mut self, mapped: &CosmicMapped, tile: Rectangle<i32, Local>) {
+        let full = layer_map_for_output(self.space.outputs().next().unwrap())
+            .non_exclusive_zone()
+            .as_local();
+        self.animations.insert(
+            mapped.clone(),
+            Animation::Tiled {
+                start: Instant::now(),
+                previous_geometry: full,
+                restore_target: Some(tile),
+            },
+        );
+    }
+
+    pub fn restore_maximized(&mut self, mapped: CosmicMapped, from: Rectangle<i32, Local>) {
+        self.map_maximized(mapped.clone(), from, false);
+        let target_geometry = layer_map_for_output(self.space.outputs().next().unwrap())
+            .non_exclusive_zone()
+            .as_local();
+        self.animations.insert(
+            mapped,
+            Animation::Unminimize {
+                start: Instant::now(),
+                previous_geometry: from,
+                target_geometry,
+            },
+        );
+    }
+
     pub fn map_maximized(
         &mut self,
         mapped: CosmicMapped,
@@ -418,24 +448,25 @@ impl FloatingLayout {
         mapped.moved_since_mapped.store(true, Ordering::SeqCst);
 
         if animate {
-            if let Some(existing_anim) = self.animations.get_mut(&mapped) {
-                match existing_anim {
-                    Animation::Unminimize {
-                        target_geometry, ..
-                    } => {
-                        *target_geometry = geometry;
-                    }
-                    Animation::Open { .. }
-                    | Animation::Minimize { .. }
-                    | Animation::Tiled { .. }
-                    | Animation::Shake { .. } => {}
-                }
+            if let Some(Animation::Unminimize {
+                target_geometry, ..
+            }) = self.animations.get_mut(&mapped)
+            {
+                *target_geometry = geometry;
             } else {
+                let from = match self.animations.get(&mapped) {
+                    Some(Animation::Tiled {
+                        restore_target: Some(tile),
+                        ..
+                    }) => *tile,
+                    _ => previous_geometry,
+                };
                 self.animations.insert(
                     mapped.clone(),
                     Animation::Tiled {
                         start: Instant::now(),
-                        previous_geometry,
+                        previous_geometry: from,
+                        restore_target: None,
                     },
                 );
             }
@@ -675,6 +706,7 @@ impl FloatingLayout {
             self.animations.insert(
                 mapped.clone(),
                 Animation::Tiled {
+                    restore_target: None,
                     start: Instant::now(),
                     previous_geometry,
                 },
@@ -1622,25 +1654,25 @@ impl FloatingLayout {
                         previous_geometry,
                         target_geometry,
                         ..
-                    } => Some((
-                        *previous_geometry,
-                        *target_geometry,
-                        anim.progress(frame_time),
-                    )),
+                    } => Some((*previous_geometry, *target_geometry)),
                     Animation::Unminimize {
                         previous_geometry,
                         target_geometry,
                         ..
-                    } => Some((
-                        *target_geometry,
-                        *previous_geometry,
-                        1. - anim.progress(frame_time),
-                    )),
+                    } => Some((*target_geometry, *previous_geometry)),
                     _ => None,
                 };
-                if let Some((window, icon, t)) = flight
+                if let Some((window, icon)) = flight
                     && let Some(lamp) = crate::shell::transition::genie::render(
-                        renderer, elem, window, icon, t, output, alpha,
+                        renderer,
+                        elem,
+                        window,
+                        icon,
+                        anim.progress(frame_time),
+                        matches!(anim, Animation::Minimize { .. }),
+                        frame_time,
+                        output,
+                        alpha,
                     )
                 {
                     push(CosmicMappedRenderElement::Genie(lamp));
@@ -1657,13 +1689,20 @@ impl FloatingLayout {
                 && elem.is_maximized(true)
             {
                 let client = elem.geometry().to_physical_precise_round(output_scale);
-                let mut geo = anim.geometry(
+                let t = elem.zoom_motion.lock().unwrap().sample(
                     frame_time,
-                    output_geometry,
-                    output_geometry.as_local(),
-                    None,
-                    self.gaps(),
+                    anim.progress(frame_time),
+                    true,
+                    anim.duration(),
+                    false,
                 );
+                let mut geo = ease(
+                    Linear,
+                    EaseRectangle(*previous_geometry),
+                    EaseRectangle(output_geometry.as_local()),
+                    t,
+                )
+                .unwrap();
                 if elem.geometry().size == previous_geometry.size.as_logical()
                     && !elem.is_maximized(false)
                 {
@@ -1712,17 +1751,37 @@ impl FloatingLayout {
 
             let maybe_map = if let Some(anim) = self.animations.get(elem) {
                 let original_geo = anim.previous_geometry();
-                geometry = anim.geometry(
-                    frame_time,
-                    output_geometry,
-                    self.space
-                        .element_geometry(elem)
-                        .map(RectExt::as_local)
-                        .unwrap_or(geometry),
-                    elem.floating_tiled.lock().unwrap().as_ref(),
-                    self.gaps(),
-                );
-
+                geometry = if let Animation::Tiled {
+                    restore_target: Some(tile),
+                    ..
+                } = anim
+                {
+                    let t = elem.zoom_motion.lock().unwrap().sample(
+                        frame_time,
+                        anim.progress(frame_time),
+                        false,
+                        anim.duration(),
+                        false,
+                    );
+                    ease(
+                        Linear,
+                        EaseRectangle(*tile),
+                        EaseRectangle(*original_geo),
+                        t,
+                    )
+                    .unwrap()
+                } else {
+                    anim.geometry(
+                        frame_time,
+                        output_geometry,
+                        self.space
+                            .element_geometry(elem)
+                            .map(RectExt::as_local)
+                            .unwrap_or(geometry),
+                        elem.floating_tiled.lock().unwrap().as_ref(),
+                        self.gaps(),
+                    )
+                };
                 let buffer_size = elem.geometry().size;
                 let scale = Scale {
                     x: geometry.size.w as f64 / buffer_size.w as f64,

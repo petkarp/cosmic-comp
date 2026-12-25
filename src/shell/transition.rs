@@ -2,7 +2,9 @@
 //! Window motion. Retain the already-imported client textures, never pixels
 //! copied from the output (which could contain unrelated windows).
 pub(crate) mod genie;
+mod motion;
 use crate::backend::render::{element::AsGlowRenderer, wayland::SurfaceRenderElement};
+pub(crate) use motion::Motion;
 use smithay::backend::{
     allocator::Fourcc,
     renderer::{Bind, Color32F, Frame, Offscreen, Renderer, gles::GlesError, glow::GlowRenderer},
@@ -198,6 +200,7 @@ impl Snapshot {
     // maximized image moves with the top-left corner and is cropped to fit.
     pub(super) fn draw_restore(
         &self,
+        mapped: &super::element::CosmicMapped,
         frame_time: Instant,
         renderer: &mut GlowRenderer,
         scale: f64,
@@ -222,6 +225,14 @@ impl Snapshot {
         if part._buffer.is_some() {
             return;
         }
+        let t = 1.
+            - mapped.zoom_motion.lock().unwrap().sample(
+                frame_time,
+                t as f32,
+                false,
+                self.duration(),
+                false,
+            ) as f64;
         let rect = restore_bounds(self.bounds, tile, t);
         let size = rect
             .size
@@ -339,7 +350,7 @@ fn restore_bounds(
     to: Rectangle<i32, Physical>,
     t: f64,
 ) -> Rectangle<i32, Physical> {
-    let p = t * t * (3. - 2. * t);
+    let p = t;
     let mix = |a: i32, b: i32| (a as f64 + (b as f64 - a as f64) * p).round() as i32;
     Rectangle::new(
         (mix(from.loc.x, to.loc.x), mix(from.loc.y, to.loc.y)).into(),

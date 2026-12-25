@@ -97,6 +97,8 @@ pub struct CosmicMapped {
     element: CosmicMappedInternal,
 
     // associated data
+    pub(super) dock_motion: Arc<Mutex<super::transition::Motion>>,
+    pub(super) zoom_motion: Arc<Mutex<super::transition::Motion>>,
     pub(super) preview: Arc<Mutex<super::transition::Preview>>,
     pub maximized_state: Arc<Mutex<Option<MaximizedState>>>,
 
@@ -1098,6 +1100,8 @@ impl From<CosmicWindow> for CosmicMapped {
     fn from(w: CosmicWindow) -> Self {
         CosmicMapped {
             element: CosmicMappedInternal::Window(w),
+            dock_motion: Default::default(),
+            zoom_motion: Default::default(),
             preview: Default::default(),
             maximized_state: Arc::new(Mutex::new(None)),
             tiling_node_id: Arc::new(Mutex::new(None)),
@@ -1116,6 +1120,8 @@ impl From<CosmicStack> for CosmicMapped {
     fn from(s: CosmicStack) -> Self {
         CosmicMapped {
             element: CosmicMappedInternal::Stack(s),
+            dock_motion: Default::default(),
+            zoom_motion: Default::default(),
             preview: Default::default(),
             maximized_state: Arc::new(Mutex::new(None)),
             tiling_node_id: Arc::new(Mutex::new(None)),

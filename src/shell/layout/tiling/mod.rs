@@ -91,7 +91,7 @@ fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
     if matches!(duration, MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION) {
         return t;
     }
-    if duration == CLOSE_REFLOW {
+    if matches!(duration, CLOSE_REFLOW | DRAG_REFLOW) {
         // Zero velocity at each end, with a gentler peak than cubic ease-in-out.
         t * t * (3. - 2. * t)
     } else {
@@ -112,8 +112,9 @@ fn close_reflow_is_smooth_and_bounded() {
 pub const ANIMATION_DURATION: Duration = Duration::from_millis(180);
 pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(380);
 const RESTORE_DURATION: Duration = Duration::from_millis(340);
-pub const MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(150);
-pub const INITIAL_MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(500);
+pub const MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(70);
+pub const INITIAL_MOUSE_ANIMATION_DELAY: Duration = Duration::from_millis(115);
+const DRAG_REFLOW: Duration = Duration::from_millis(155);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeDesc {
@@ -134,18 +135,54 @@ enum TargetZone {
 }
 
 impl TargetZone {
-    fn is_window_zone(&self) -> bool {
-        matches!(
-            self,
-            TargetZone::WindowStack(..) | TargetZone::WindowSplit(_, _)
-        )
+    fn pending(
+        &self,
+        previous: Option<(Instant, Self)>,
+        candidate: Self,
+        now: Instant,
+    ) -> Option<(Instant, Self)> {
+        if *self == candidate {
+            return None;
+        }
+        let delay = if matches!(self, Self::InitialPlaceholder(_)) {
+            INITIAL_MOUSE_ANIMATION_DELAY
+        } else {
+            MOUSE_ANIMATION_DELAY
+        };
+        // Only a continuous hover counts. Motion events over the same zone
+        // must not postpone the preview, even when the pointer comes to rest.
+        let deadline = previous
+            .filter(|(_, zone)| *zone == candidate)
+            .map_or_else(|| now + delay, |(at, _)| at);
+        Some((deadline, candidate))
     }
+}
+
+#[test]
+fn drag_dwell_tracks_one_candidate_and_cancels() {
+    let mut tree = Tree::new();
+    let id = tree.insert(Node::new(()), InsertBehavior::AsRoot).unwrap();
+    let start = TargetZone::InitialPlaceholder(id.clone());
+    let left = TargetZone::WindowSplit(id.clone(), Direction::Left);
+    let right = TargetZone::WindowSplit(id, Direction::Right);
+    let t = Instant::now();
+    let later = t + Duration::from_millis(50);
+    let first = start.pending(None, left.clone(), t);
+    assert_eq!(start.pending(first.clone(), left, later), first);
+    let second = start.pending(first, right, later);
+    assert_eq!(
+        second.as_ref().unwrap().0,
+        later + INITIAL_MOUSE_ANIMATION_DELAY
+    );
+    assert!(start.pending(second, start.clone(), later).is_none());
+    assert_eq!(layout_progress(DRAG_REFLOW / 2, DRAG_REFLOW), 0.5);
 }
 
 #[derive(Debug, Clone, Default)]
 struct TreeQueue {
     // No dead client or interactive placeholder in the live tree. Only the
     // removed split is retained, and any subsequent layout edit invalidates it.
+    pending_drop: Option<(Instant, TargetZone)>,
     vacancy: Option<(Instant, RestoreTilingState)>,
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
     animation_start: Option<Instant>,
@@ -159,6 +196,7 @@ impl TreeQueue {
         duration: impl Into<Option<Duration>>,
         blocker: Option<TilingBlocker>,
     ) {
+        self.pending_drop = None;
         self.vacancy = None;
         self.trees
             .push_back((tree, duration.into().unwrap_or(Duration::ZERO), blocker))
@@ -172,7 +210,7 @@ pub struct TilingLayout {
     focus_fade: Arc<std::sync::Mutex<FocusFade<NodeId>>>,
     backdrop_id: Id,
     swapping_stack_surface_id: Id,
-    last_overview_hover: Option<(Option<Instant>, TargetZone)>,
+    last_overview_hover: Option<TargetZone>,
     pub theme: cosmic::Theme,
     pub appearance: AppearanceConfig,
 }
@@ -394,6 +432,7 @@ impl TilingLayout {
         TilingLayout {
             focus_fade: Default::default(),
             queue: TreeQueue {
+                pending_drop: None,
                 vacancy: None,
                 trees: {
                     let mut queue = VecDeque::new();
@@ -1479,8 +1518,7 @@ impl TilingLayout {
         // Initialize last_overview_hover to the placeholder position so that
         // dropping without mouse movement restores the window to its original position
         if matches!(type_, PlaceholderType::GrabbedWindow) {
-            self.last_overview_hover =
-                Some((None, TargetZone::InitialPlaceholder(node_id.clone())));
+            self.last_overview_hover = Some(TargetZone::InitialPlaceholder(node_id.clone()));
         }
 
         let data = self
@@ -2463,12 +2501,21 @@ impl TilingLayout {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.queue.vacancy.is_some()
+        self.queue.pending_drop.is_some()
+            || self.queue.vacancy.is_some()
             || self.queue.animation_start.is_some()
             || self.focus_fade.lock().unwrap().running(Instant::now())
     }
 
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
+        if self.queue.animation_start.is_none()
+            && self.queue.trees.len() == 1
+            && let Some((deadline, _)) = &self.queue.pending_drop
+            && Instant::now() >= *deadline
+        {
+            let (_, zone) = self.queue.pending_drop.take().unwrap();
+            self.apply_drop_zone(zone);
+        }
         let mut clients = HashMap::new();
         if self
             .queue
@@ -2498,20 +2545,46 @@ impl TilingLayout {
         if let Some(start) = self.queue.animation_start {
             let elapsed = now.duration_since(start);
             let duration = self.queue.trees[1].1;
-            // Redirect only ordinary layout changes whose client commits
-            // have cleared their blockers. Preserve minimize and swap timing.
+            // Only interrupt a dock flight for the same window. An unrelated
+            // minimize must still get its own animation and configure barrier.
+            let trees = &self.queue.trees;
+            let reverse = ready_trees == 2
+                && matches!(
+                    (duration, trees[2].1),
+                    (MINIMIZE_ANIMATION_DURATION, RESTORE_DURATION)
+                        | (RESTORE_DURATION, MINIMIZE_ANIMATION_DURATION)
+                )
+                && {
+                    let source = &trees[if duration == RESTORE_DURATION { 1 } else { 0 }].0;
+                    let dest = &trees[2].0;
+                    source.root_node_id().is_some_and(|root| {
+                        source.traverse_pre_order_ids(root).unwrap().any(|id| {
+                            let Data::Mapped {
+                                mapped,
+                                minimize_rect: Some(_),
+                                ..
+                            } = source.get(&id).unwrap().data()
+                            else {
+                                return false;
+                            };
+                            if duration == RESTORE_DURATION {
+                                mapped.is_minimized()
+                            } else {
+                                dest.root_node_id().is_some_and(|r| {
+                                    dest.traverse_pre_order_ids(r).unwrap().any(|n| {
+                                        dest.get(&n).unwrap().data().is_mapped(Some(mapped))
+                                    })
+                                })
+                            }
+                        })
+                    })
+                };
             let redirect = elapsed < duration
                 && ready_trees > 1
-                && self
-                    .queue
-                    .trees
-                    .iter()
-                    .skip(1)
-                    .take(ready_trees)
-                    .all(|(_, d, b)| {
-                        matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW)
-                            && b.as_ref().is_none_or(|b| b.is_processed())
-                    });
+                && trees.iter().skip(1).take(ready_trees).all(|(_, d, b)| {
+                    (reverse || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
+                        && b.as_ref().is_none_or(|b| b.is_processed())
+                });
             if elapsed >= duration || redirect {
                 if redirect {
                     let frame = spring::Frame {
@@ -2535,8 +2608,12 @@ impl TilingLayout {
                         .collect::<Vec<_>>()
                         .into_iter()
                     {
-                        if let Data::Mapped { minimize_rect, .. } =
-                            front.0.get_mut(&node).unwrap().data_mut()
+                        if let Data::Mapped {
+                            mapped,
+                            minimize_rect,
+                            ..
+                        } = front.0.get_mut(&node).unwrap().data_mut()
+                            && !mapped.is_minimized()
                         {
                             minimize_rect.take();
                         }
@@ -2756,9 +2833,7 @@ impl TilingLayout {
     }
 
     pub fn stacking_indicator(&self) -> Option<Rectangle<i32, Local>> {
-        if let Some(TargetZone::WindowStack(_, geo)) =
-            self.last_overview_hover.as_ref().map(|(_, zone)| zone)
-        {
+        if let Some(TargetZone::WindowStack(_, geo)) = self.last_overview_hover.as_ref() {
             Some(*geo)
         } else {
             None
@@ -2766,6 +2841,7 @@ impl TilingLayout {
     }
 
     pub fn cleanup_drag(&mut self) {
+        self.queue.pending_drop = None;
         let old_tree = &self.queue.trees.back().unwrap().0;
         let mut new_tree = None;
 
@@ -2800,6 +2876,7 @@ impl TilingLayout {
     }
 
     pub fn drop_window(&mut self, window: CosmicMapped) -> (CosmicMapped, Point<i32, Local>) {
+        self.queue.pending_drop = None;
         let gaps = self.gaps();
 
         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
@@ -2810,7 +2887,7 @@ impl TilingLayout {
             window.set_bounds(layer_map.non_exclusive_zone().size);
         }
 
-        let mapped = match self.last_overview_hover.as_ref().map(|(_, zone)| zone) {
+        let mapped = match self.last_overview_hover.as_ref() {
             Some(TargetZone::GroupEdge(group_id, direction)) if tree.get(group_id).is_ok() => {
                 let new_id = tree
                     .insert(
@@ -3519,6 +3596,7 @@ impl TilingLayout {
         overview: OverviewMode,
     ) {
         let gaps = self.gaps();
+        let pending = self.queue.pending_drop.take();
         let last_overview_hover = &mut self.last_overview_hover;
         let tree = &self.queue.trees.back().unwrap().0;
         let Some(root) = tree.root_node_id() else {
@@ -3644,7 +3722,7 @@ impl TilingLayout {
             ] {
                 let is_hovered = matches!(
                     &*last_overview_hover,
-                    Some((_, TargetZone::GroupEdge(id, d))) if *id == res_id && *d == dir
+                    Some(TargetZone::GroupEdge(id, d)) if *id == res_id && *d == dir
                 );
                 let thickness = if is_hovered { 80 } else { 32 };
 
@@ -3768,50 +3846,31 @@ impl TilingLayout {
             }
         });
 
-        let Some((instant, old_target_zone)) = last_overview_hover else {
-            *last_overview_hover = Some((
-                None,
-                tree.traverse_pre_order_ids(root)
-                    .unwrap()
-                    .find(|id| {
-                        matches!(
-                            tree.get(id).unwrap().data(),
-                            Data::Placeholder {
-                                type_: PlaceholderType::GrabbedWindow,
-                                ..
-                            }
-                        )
-                    })
-                    .map(TargetZone::InitialPlaceholder)
-                    .unwrap_or(TargetZone::Initial),
-            ));
+        let old = last_overview_hover.get_or_insert_with(|| {
+            tree.traverse_pre_order_ids(root)
+                .unwrap()
+                .find(|id| {
+                    matches!(
+                        tree.get(id).unwrap().data(),
+                        Data::Placeholder {
+                            type_: PlaceholderType::GrabbedWindow,
+                            ..
+                        }
+                    )
+                })
+                .map(TargetZone::InitialPlaceholder)
+                .unwrap_or(TargetZone::Initial)
+        });
+        self.queue.pending_drop = old.pending(pending, target_zone, Instant::now());
+    }
+
+    fn apply_drop_zone(&mut self, target_zone: TargetZone) {
+        let gaps = self.gaps();
+        let Some(old_target_zone) = self.last_overview_hover.as_mut() else {
             return;
         };
-
-        if *old_target_zone == target_zone {
-            *instant = None;
-            return;
-        }
-
-        let Some(since) = *instant else {
-            *instant = Some(Instant::now());
-            return;
-        };
-
-        let delay = match old_target_zone {
-            TargetZone::InitialPlaceholder(_) => INITIAL_MOUSE_ANIMATION_DELAY,
-            _ => MOUSE_ANIMATION_DELAY,
-        };
-        if Instant::now().duration_since(since) <= delay {
-            return;
-        }
-
-        let duration = if target_zone.is_window_zone() && !old_target_zone.is_window_zone() {
-            ANIMATION_DURATION * 2
-        } else {
-            ANIMATION_DURATION
-        };
-
+        let tree = &self.queue.trees.back().unwrap().0;
+        let duration = DRAG_REFLOW;
         let mut tree = tree.copy_clone();
 
         // remove old placeholders
@@ -3911,7 +3970,6 @@ impl TilingLayout {
             self.queue.push_tree(tree, duration, blocker);
         }
 
-        *instant = None;
         *old_target_zone = target_zone;
     }
 
@@ -4081,7 +4139,10 @@ impl TilingLayout {
         });
         let percentage = layout_progress(elapsed, *duration);
         let reflow = (elapsed < *duration
-            && matches!(*duration, ANIMATION_DURATION | CLOSE_REFLOW)
+            && matches!(
+                *duration,
+                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
+            )
             && matches!(overview.0, OverviewMode::None))
         .then(|| spring::Frame {
             spring: spring::Spring::new(elapsed, *duration),
@@ -4094,7 +4155,7 @@ impl TilingLayout {
             overview.0.trigger(),
             Some(Trigger::Pointer(_) | Trigger::Tool(_, _))
         ))
-        .then(|| self.last_overview_hover.as_ref().map(|(_, zone)| zone));
+        .then(|| self.last_overview_hover.as_ref());
         let swap_desc = if let Some(Trigger::KeyboardSwap(_, desc)) = overview.0.trigger() {
             Some(desc.clone())
         } else {
@@ -4126,6 +4187,7 @@ impl TilingLayout {
 
             // all old windows we want to fade out
             render_old_tree_windows(
+                frame_time,
                 &self.output,
                 reference_tree,
                 target_tree,
@@ -4248,7 +4310,10 @@ impl TilingLayout {
         });
         let percentage = layout_progress(elapsed, *duration);
         let reflow = (elapsed < *duration
-            && matches!(*duration, ANIMATION_DURATION | CLOSE_REFLOW)
+            && matches!(
+                *duration,
+                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
+            )
             && matches!(overview.0, OverviewMode::None))
         .then(|| spring::Frame {
             spring: spring::Spring::new(elapsed, *duration),
@@ -4260,7 +4325,7 @@ impl TilingLayout {
             overview.0.trigger(),
             Some(Trigger::Pointer(_) | Trigger::Tool(_, _))
         ))
-        .then(|| self.last_overview_hover.as_ref().map(|(_, zone)| zone));
+        .then(|| self.last_overview_hover.as_ref());
         let swap_desc = if let Some(Trigger::KeyboardSwap(_, desc)) = overview.0.trigger() {
             Some(desc.clone())
         } else {
@@ -5048,6 +5113,7 @@ fn render_old_tree_popups<R>(
 }
 
 fn render_old_tree_windows<R>(
+    frame_time: Instant,
     output: &Output,
     reference_tree: &Tree<Data>,
     target_tree: &Tree<Data>,
@@ -5109,7 +5175,7 @@ fn render_old_tree_windows<R>(
             if let Some((window, icon)) = flight
                 && !is_swap_mode
                 && let Some(lamp) = crate::shell::transition::genie::render(
-                    renderer, mapped, window, icon, percentage, output, 1.,
+                    renderer, mapped, window, icon, percentage, true, frame_time, output, 1.,
                 )
             {
                 push(CosmicMappedRenderElement::Genie(lamp));
@@ -5651,7 +5717,9 @@ fn render_new_tree_windows<R>(
                     mapped,
                     *original_geo,
                     *icon,
-                    1. - percentage,
+                    percentage,
+                    false,
+                    frame_time,
                     output,
                     1.,
                 )

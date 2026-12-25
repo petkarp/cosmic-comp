@@ -1107,6 +1107,10 @@ impl Workspace {
                             use_geometry.then_some(state.original_geometry.size.as_logical()),
                             None,
                         );
+                        if use_geometry && state.original_snapped.is_none() {
+                            self.floating_layer
+                                .restore_floating(elem, state.original_geometry);
+                        }
                         // Re-apply the snap if the window was snapped before maximizing
                         if let Some(corners) = state.original_snapped {
                             self.floating_layer.snap_to_corner(elem, &corners);
@@ -1301,7 +1305,7 @@ impl Workspace {
                             original_snapped: None,
                         });
                         std::mem::drop(state);
-                        self.floating_layer.map_maximized(window, from, true);
+                        self.floating_layer.restore_maximized(window, from);
                     }
                 } else {
                     self.floating_layer.map(window.clone(), None);
@@ -1318,7 +1322,7 @@ impl Workspace {
                             original_snapped: None,
                         });
                         std::mem::drop(state);
-                        self.floating_layer.map_maximized(window, from, true);
+                        self.floating_layer.restore_maximized(window, from);
                     } else {
                         // get the right animation
                         self.floating_layer
@@ -1892,6 +1896,7 @@ impl Workspace {
                 && let Some((_, tile)) = self.tiling_layer.mapped().find(|(m, _)| *m == mapped)
             {
                 animation.draw_restore(
+                    mapped,
                     frame_time,
                     renderer.glow_renderer_mut(),
                     output_scale,

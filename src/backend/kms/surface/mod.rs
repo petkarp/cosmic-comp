@@ -1188,19 +1188,24 @@ impl SurfaceThreadState {
                 self.timings.refresh_interval(),
                 vrr,
             );
-        let mut elements = output_elements(
-            Some(&render_node),
-            &mut renderer,
-            &self.shell,
-            frame_time,
-            now,
-            self.mirroring.as_ref().unwrap_or(&self.output),
-            CursorMode::All,
-            #[cfg(not(feature = "debug"))]
-            None,
-            #[cfg(feature = "debug")]
-            Some((&self.egui, &self.timings)),
-            Some(self.target_node),
+        let mut elements = crate::backend::render::wayland::blur_effect::with_budget(
+            self.timings.reduce_effects() && !vrr,
+            || {
+                output_elements(
+                    Some(&render_node),
+                    &mut renderer,
+                    &self.shell,
+                    frame_time,
+                    now,
+                    self.mirroring.as_ref().unwrap_or(&self.output),
+                    CursorMode::All,
+                    #[cfg(not(feature = "debug"))]
+                    None,
+                    #[cfg(feature = "debug")]
+                    Some((&self.egui, &self.timings)),
+                    Some(self.target_node),
+                )
+            },
         )
         .map_err(|err| {
             anyhow::format_err!("Failed to accumulate elements for rendering: {:?}", err)

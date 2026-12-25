@@ -107,7 +107,9 @@ pub(crate) fn render<R: AsGlowRenderer>(
     mapped: &CosmicMapped,
     window: Rect,
     icon: Rect,
-    t: f32,
+    phase: f32,
+    minimizing: bool,
+    frame_time: std::time::Instant,
     output: &smithay::output::Output,
     opacity: f32,
 ) -> Option<TextureShaderElement> {
@@ -120,6 +122,13 @@ pub(crate) fn render<R: AsGlowRenderer>(
         .clone();
     let scale = output.current_scale().fractional_scale();
     let screen = output.geometry().size;
+    let t = mapped.dock_motion.lock().unwrap().sample(
+        frame_time,
+        phase,
+        minimizing,
+        std::time::Duration::from_millis(if minimizing { 380 } else { 340 }),
+        true,
+    );
     let shape = lamp(window, icon, t, (screen.w, screen.h))?;
     let mut preview = mapped.preview.lock().unwrap();
     let context = renderer.context_id();

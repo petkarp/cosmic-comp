@@ -16,6 +16,7 @@ pub struct Timings {
     vendor: Option<u32>,
     stats: Option<FrameStats>,
     extra_margin: Duration,
+    budget: FrameBudget,
 
     pub pending_frame: Option<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
@@ -53,7 +54,58 @@ impl Frame {
     }
 }
 
+#[derive(Default, Debug)]
+struct FrameBudget {
+    reduced: bool,
+    streak: u8,
+}
+
+impl FrameBudget {
+    fn observe(&mut self, interval: Duration, work: Duration, missed: bool) {
+        if interval.is_zero() {
+            return;
+        }
+        // Require sustained pressure, then a longer run with ample headroom.
+        let (qualifies, count) = if self.reduced {
+            (!missed && work <= interval / 2, 30)
+        } else {
+            (missed || work >= interval.mul_f32(0.75), 3)
+        };
+        self.streak = if qualifies { self.streak + 1 } else { 0 };
+        if self.streak >= count {
+            self.reduced = !self.reduced;
+            self.streak = 0;
+        }
+    }
+}
+
+#[test]
+fn budget_tracks_refresh_and_recovers() {
+    let ms = Duration::from_millis;
+    for interval in [ms(10), Duration::from_nanos(16_666_667)] {
+        let mut b = FrameBudget::default();
+        for _ in 0..3 {
+            b.observe(interval, ms(8), false);
+        }
+        assert_eq!(b.reduced, interval == ms(10));
+        for _ in 0..3 {
+            b.observe(interval, ms(2), true);
+        }
+        assert!(b.reduced);
+        for _ in 0..29 {
+            b.observe(interval, ms(3), false);
+        }
+        assert!(b.reduced);
+        b.observe(interval, ms(3), false);
+        assert!(!b.reduced);
+    }
+}
+
 impl Timings {
+    pub fn reduce_effects(&self) -> bool {
+        self.budget.reduced
+    }
+
     const CLEANUP: usize = 360;
 
     pub fn new(
@@ -94,6 +146,7 @@ impl Timings {
             stats: tracing::enabled!(tracing::Level::INFO).then(FrameStats::default),
 
             extra_margin: Duration::ZERO,
+            budget: FrameBudget::default(),
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }
@@ -113,6 +166,7 @@ impl Timings {
 
         self.previous_frames.clear();
         self.extra_margin = Duration::ZERO;
+        self.budget = FrameBudget::default();
         if let Some(stats) = &mut self.stats {
             *stats = FrameStats::default();
         }
@@ -127,6 +181,7 @@ impl Timings {
     pub fn set_vrr(&mut self, vrr: bool) {
         if vrr != self.vrr {
             self.extra_margin = Duration::ZERO;
+            self.budget = FrameBudget::default();
         }
         self.vrr = vrr;
     }
@@ -189,6 +244,10 @@ impl Timings {
             if let Some(stats) = &mut self.stats {
                 stats.max_start_lag = stats.max_start_lag.max(start_lag);
                 stats.record(output, &new_frame, target, interval);
+            }
+            if !self.vrr && self.vendor != Some(0x10de) && !target.is_zero() {
+                let late = Duration::from(value).saturating_sub(target) > interval / 2;
+                self.budget.observe(interval, new_frame.submit_time(), late);
             }
             self.update_margin(
                 target,
@@ -576,6 +635,7 @@ mod tests {
             vendor: None,
             stats: None,
             extra_margin: Duration::ZERO,
+            budget: FrameBudget::default(),
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }

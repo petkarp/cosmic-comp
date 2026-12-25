@@ -64,6 +64,22 @@ struct BlurParameters {
 static HALF_RES_BLUR: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("COSMIC_HALF_RES_BLUR").is_some_and(|v| v == "1"));
 
+thread_local! {
+    static REDUCED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+// Only the current output traversal sees this budget, including on nested renders.
+pub(crate) fn with_budget<T>(reduced: bool, render: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REDUCED.set(self.0);
+        }
+    }
+    let _reset = Reset(REDUCED.replace(reduced));
+    render()
+}
+
 fn blur_plan(
     src: Size<f64, Buffer>,
     mut params: BlurParameters,
@@ -80,6 +96,9 @@ fn blur_plan(
     // Each remaining level now starts at the same physical resolution as
     // the next level of the original pyramid. Keep its texel offset intact.
     params.passes -= 1;
+    if REDUCED.get() && params.passes >= 3 {
+        return blur_plan(half.to_f64(), params, true);
+    }
     (half.to_f64(), params)
 }
 
@@ -342,7 +361,7 @@ impl BlurElement {
         let (src, params) = blur_plan(
             src,
             BLUR_PARAMS[strength.min(MAX_STEPS - 1)],
-            *HALF_RES_BLUR,
+            *HALF_RES_BLUR || REDUCED.get(),
         );
 
         let dirty = !(state
@@ -846,6 +865,22 @@ fn render_blur(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_only_changes_the_current_output() {
+        let size = Size::<f64, Buffer>::from((3840., 2160.));
+        let params = *BLUR_PARAMS.last().unwrap();
+        let normal = blur_plan(size, params, true);
+        with_budget(true, || {
+            let (src, plan) = blur_plan(size, params, true);
+            assert_eq!(src.w, 960.);
+            assert_eq!(plan.passes, 2);
+            assert_eq!(plan.extended_radius, params.extended_radius);
+            with_budget(false, || assert_eq!(blur_plan(size, params, true), normal));
+            assert_eq!(blur_plan(size, params, true).0, src);
+        });
+        assert_eq!(blur_plan(size, params, true), normal);
+    }
 
     #[test]
     fn half_resolution_preserves_margin_and_smallest_level() {
