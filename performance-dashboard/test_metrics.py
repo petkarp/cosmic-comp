@@ -5,11 +5,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from metrics import camera, utilization, throttle_delta
+from metrics import camera, utilization, throttle_delta, pacing_summary
 from power import READER
 
 
 class Tests(unittest.TestCase):
+    def test_pacing_summary(self):
+        self.assertEqual(pacing_summary({}), 'No samples')
+        samples = {'DP': [(60, 0, 16.7), (58, 2, 33.3)], 'eDP': [(100, 0, 10)]}
+        self.assertEqual(pacing_summary(samples),
+                         'DP  59.0 fps  ·  2 late  ·  33.3 ms worst\n'
+                         'eDP  100.0 fps  ·  0 late  ·  10.0 ms worst')
+
     def test_overlapping_notifications(self):
         self.assertEqual(throttle_delta({0: 10, 1: 20}, {0: 12, 1: 22}), 2)
         self.assertIsNone(throttle_delta({0: 10}, {0: 2}))

@@ -18,7 +18,9 @@ Each card scales the desktop layout to fit. Window names and close buttons
 overlay the previews without taking layout space. On compositors supporting
 Wayland alpha modification, controls and borders fade in as previews settle
 and fade out during the return animation. Inactive workspace previews fade
-in place. A translucent black layer dims the wallpaper by 25%. Hover over
+in place. After the opening animation, inactive workspaces refresh changed
+window previews at most eight times per second. Active previews follow
+window updates. A translucent black layer dims the wallpaper by 25%. Hover over
 a preview to reveal its close button. Desktop slots grow by up to 1.5%
 on hover, capped at eight pixels to protect neighboring previews.
 

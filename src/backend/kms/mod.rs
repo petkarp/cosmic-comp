@@ -65,6 +65,28 @@ mod device;
 mod drm_helpers;
 pub mod render;
 mod surface;
+
+// Tag the destination without forcing an extra frame before the client commits.
+// Only an event timestamp crosses threads. No key or pointer data is stored.
+#[derive(Default)]
+struct InputStamp(std::sync::atomic::AtomicU64);
+
+pub(crate) fn note_input(output: &Output, now: Duration) {
+    output
+        .user_data()
+        .get_or_insert_threadsafe(InputStamp::default)
+        .0
+        .store(now.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn take_input(output: &Output) -> Duration {
+    output
+        .user_data()
+        .get::<InputStamp>()
+        .map_or(Duration::ZERO, |stamp| {
+            Duration::from_nanos(stamp.0.swap(0, std::sync::atomic::Ordering::Relaxed))
+        })
+}
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;

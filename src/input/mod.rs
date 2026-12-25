@@ -269,7 +269,10 @@ impl State {
                     }
                 }
                 // KMS also schedules any mirrors of this output.
-                InputRedraw::Pointer(output) => kms.schedule_render(&output),
+                InputRedraw::Pointer(output) => {
+                    crate::backend::kms::note_input(&output, self.common.clock.now().into());
+                    kms.schedule_render(&output);
+                }
                 InputRedraw::ClientCommit => {}
             }
         }
@@ -453,6 +456,10 @@ impl State {
                             && let Some(surface) = focus.wl_surface()
                             && let Some(client) = surface.client()
                         {
+                            crate::backend::kms::note_input(
+                                &seat.focused_or_active_output(),
+                                self.common.clock.now().into(),
+                            );
                             let _ = self
                                 .common
                                 .display_handle
@@ -1330,6 +1337,10 @@ impl State {
                             && self.common.shell.read().input_redraw_is_local()
                             && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
                         {
+                            crate::backend::kms::note_input(
+                                &seat.active_output(),
+                                self.common.clock.now().into(),
+                            );
                             *redraw = InputRedraw::ClientCommit;
                         }
                         ptr.axis(self, frame);

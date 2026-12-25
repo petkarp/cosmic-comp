@@ -46,8 +46,9 @@ counter, camera and energy-reader tests.
 
 ## Battery recording
 
-When the display probe is off, **Check FPS for 15 s** runs a short test,
-stops requesting frames and shows each display’s mean reported FPS. Use
+The display probe starts off on both AC and battery. **Check FPS for 15 s** runs a short test,
+stops requesting frames and shows each display’s mean reported FPS,
+total late intervals and worst frame interval. Use
 the switch for continuous monitoring. Switching off ends a check early.
 
 The display probe pauses on battery by default. You can manually enable it

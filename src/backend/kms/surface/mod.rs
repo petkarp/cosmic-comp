@@ -144,6 +144,7 @@ pub struct SurfaceThreadState {
     timings: Timings,
     trace: Option<latency::Trace>,
     frame_callback_seq: usize,
+    retry_at_estimated_vblank: bool,
     thread_sender: Sender<SurfaceCommand>,
 
     output: Output,
@@ -592,6 +593,7 @@ fn surface_thread(
         timings: Timings::new(None, None, false, target_node),
         trace: latency::Trace::new(&name),
         frame_callback_seq: 0,
+        retry_at_estimated_vblank: false,
         thread_sender,
 
         output,
@@ -1038,7 +1040,10 @@ impl SurfaceThreadState {
         }
 
         let now = self.clock.now().into();
-        let (estimated_presentation, render_start) = self.timings.next_frame(now);
+        let (estimated_presentation, wait) = self.timings.next_frame(now);
+        let render_start = self
+            .timings
+            .input_delay(now, super::take_input(&self.output), wait);
         // An immediate redraw has no planned sleep to compensate for.
         let planned_start = (!render_start.is_zero()).then_some(now + render_start);
 
@@ -1189,7 +1194,8 @@ impl SurfaceThreadState {
                 vrr,
             );
         let mut elements = crate::backend::render::wayland::blur_effect::with_budget(
-            self.timings.reduce_effects() && !vrr,
+            (self.timings.reduce_effects() && !vrr)
+                || crate::config::animations::get().battery_saver,
             || {
                 output_elements(
                     Some(&render_node),
@@ -1600,19 +1606,18 @@ impl SurfaceThreadState {
                 estimated_vblank: token,
                 ..
             } => {
+                // Keep the earlier timer, including any retry requested since it was armed.
+                self.retry_at_estimated_vblank |= force;
                 self.state = QueueState::WaitingForEstimatedVBlank(token);
                 return;
             }
         }
 
-        let now = self.clock.now();
-        let mut duration = target_presentation_time.saturating_sub(now.into());
-
-        // No use setting a zero timer, since we'll send frame callbacks anyway right after the call to
-        // render(). This can happen for example with unknown presentation time from DRM.
-        if duration.is_zero() {
-            duration += self.timings.refresh_interval();
-        }
+        // A new timer must not inherit requests from a cancelled timer.
+        self.retry_at_estimated_vblank = force;
+        let duration = self
+            .timings
+            .estimated_vblank_delay(self.clock.now().into(), target_presentation_time);
 
         trace!("queueing estimated vblank timer to fire in {duration:?}");
 
@@ -1620,7 +1625,7 @@ impl SurfaceThreadState {
         let token = self
             .loop_handle
             .insert_source(timer, move |_, _, data| {
-                data.on_estimated_vblank(force);
+                data.on_estimated_vblank(data.retry_at_estimated_vblank);
                 TimeoutAction::Drop
             })
             .unwrap();

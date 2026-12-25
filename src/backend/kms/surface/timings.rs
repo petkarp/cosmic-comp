@@ -389,6 +389,21 @@ impl Timings {
         (target, wait)
     }
 
+    // Limit the total wait from input to scheduled work on the next client
+    // update. Do not disturb pending timers or change presentation targets.
+    pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
+        let interval = self.refresh_interval();
+        if self.vrr
+            || interval.is_zero()
+            || input.is_zero()
+            || input > now
+            || now - input >= interval
+        {
+            return wait;
+        }
+        wait.min((interval / 4).saturating_sub(now - input))
+    }
+
     fn presentation_delay(&mut self, mut now: Duration) -> Duration {
         let Some(refresh_interval_ns) = self.refresh_interval_ns else {
             return Duration::ZERO;
@@ -444,6 +459,20 @@ impl Timings {
         } else {
             last_presentation_time + Duration::from_nanos(to_next_ns) - now
         }
+    }
+
+    pub fn estimated_vblank_delay(&self, now: Duration, target: Duration) -> Duration {
+        if target > now {
+            return target - now;
+        }
+        let interval = self.refresh_interval();
+        if self.vrr || target.is_zero() || interval.is_zero() {
+            return interval;
+        }
+        // An overdue empty frame can rejoin the fixed refresh grid. Leave at
+        // least half a period before firing to avoid a near-immediate retry.
+        let phase = (now - target).as_nanos() % interval.as_nanos();
+        (interval - Duration::from_nanos(phase as u64)).max(interval / 2)
     }
 
     pub fn past_min_render_time(&self, clock: &Clock<Monotonic>) -> bool {
@@ -532,7 +561,24 @@ impl Timings {
             return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
         };
 
-        let margin = avg_submittime + BASE_SAFETY_MARGIN + self.extra_margin;
+        // Include blocking GPU waits and KMS submission in the forecast.
+        // Leave small variations inside the existing safety margin and let
+        // peaks expire after five frames. Do not stack with late-frame recovery.
+        let reserve = if !self.vrr && !self.refresh_interval().is_zero() {
+            let peak = self
+                .previous_frames
+                .iter()
+                .rev()
+                .take(SAMPLE_TIME_WINDOW)
+                .map(Frame::submit_time)
+                .max()
+                .unwrap_or_default();
+            peak.saturating_sub(avg_submittime + BASE_SAFETY_MARGIN / 2)
+                .min(self.refresh_interval() / 8)
+        } else {
+            Duration::ZERO
+        };
+        let margin = avg_submittime + BASE_SAFETY_MARGIN + self.extra_margin.max(reserve);
         estimated_presentation_time.saturating_sub(margin)
     }
 }
@@ -641,6 +687,46 @@ mod tests {
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn input_budget_counts_client_time_and_expires() {
+        let ms = Duration::from_millis;
+        let mut t = fixed_refresh();
+        for interval in [ms(10), Duration::from_nanos(16_666_667)] {
+            t.set_refresh_interval(Some(interval));
+            let now = ms(100);
+            let delay = |stamp| t.input_delay(now, stamp, ms(8));
+            assert_eq!(delay(now), interval / 4);
+            assert_eq!(delay(now - ms(2)), interval / 4 - ms(2));
+            assert_eq!(delay(now - ms(5)), Duration::ZERO);
+            for stale in [now - interval, Duration::ZERO, now + ms(1)] {
+                assert_eq!(delay(stale), ms(8));
+            }
+            assert_eq!(t.input_delay(now, now, ms(1)), ms(1));
+        }
+        t.set_vrr(true);
+        assert_eq!(t.input_delay(ms(100), ms(100), ms(8)), ms(8));
+    }
+
+    #[test]
+    fn slow_submission_reserve_is_bounded_and_expires() {
+        let mut t = fixed_refresh();
+        let ms = Duration::from_millis;
+        let frame = |cost: u64| Frame {
+            render_start: ms(10).into(),
+            presentation_submitted: ms(10 + cost).into(),
+            presentation_presented: ms(26).into(),
+            render_duration_elements: Duration::ZERO,
+            render_duration_draw: Duration::ZERO,
+        };
+        t.previous_frames.push_back(frame(12));
+        for _ in 0..4 {
+            t.previous_frames.push_back(frame(2));
+        }
+        assert_eq!(t.render_delay(ms(16)), ms(7));
+        t.previous_frames.push_back(frame(2));
+        assert_eq!(t.render_delay(ms(16)), ms(11));
     }
 
     #[test]
@@ -820,6 +906,28 @@ mod tests {
         t.set_vrr(true);
         assert_eq!(t.next_frame(ms(99)), (ms(100), ms(0)));
         assert_eq!(t.stats.unwrap().early_predictions, 1);
+    }
+
+    #[test]
+    fn overdue_empty_frames_recover_phase_with_a_bounded_wait() {
+        let ms = Duration::from_millis;
+        let mut t = fixed_refresh();
+        for (now, target, delay) in [
+            (99, 100, 1),
+            (100, 100, 16),
+            (105, 100, 11),
+            (115, 100, 8),
+            (116, 100, 16),
+            (121, 100, 11),
+            (105, 0, 16),
+        ] {
+            assert_eq!(t.estimated_vblank_delay(ms(now), ms(target)), ms(delay));
+        }
+        t.set_vrr(true);
+        assert_eq!(t.estimated_vblank_delay(ms(105), ms(100)), ms(16));
+        t.set_vrr(false);
+        t.set_refresh_interval(None);
+        assert_eq!(t.estimated_vblank_delay(ms(105), ms(100)), ms(0));
     }
 
     #[test]

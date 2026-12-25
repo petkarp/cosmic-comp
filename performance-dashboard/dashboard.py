@@ -8,7 +8,7 @@ import time
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gio, GLib, Gtk, Gdk, Pango
-from metrics import Sensors, camera
+from metrics import Sensors, camera, pacing_summary
 from power import READER
 from energy import battery, Recording
 
@@ -120,7 +120,7 @@ class Dashboard(Gtk.Application):
         self.next_camera = 0
         self.recording = None
         self.on_battery = battery()['status'] == 'Discharging'
-        self.ac_probe = True
+        self.ac_probe = False
         self.probe_timer = None
         self.probe_samples = {}
 
@@ -141,7 +141,7 @@ class Dashboard(Gtk.Application):
         for side in ('top','bottom','start','end'):
             getattr(outer,'set_margin_'+side)(16)
         self.win.set_child(outer)
-        self.switch = Gtk.Switch(active=not self.on_battery, valign=Gtk.Align.CENTER)
+        self.switch = Gtk.Switch(active=False, valign=Gtk.Align.CENTER)
         self.switch.set_tooltip_text('A one-pixel surface on each output requests continuous frames. Switch off to measure idle power.')
         self.switch.connect('notify::active', self.toggle)
         self.burst = Gtk.Button(label='Check FPS for 15 s')
@@ -154,6 +154,7 @@ class Dashboard(Gtk.Application):
         self.outputs.set_homogeneous(True)
         outer.append(self.outputs)
         self.waiting = label('Waiting for Wayland presentation feedback…')
+        self.waiting.set_wrap(True)
         self.outputs.append(self.waiting)
         self.cpu = Tile('CPU load',BLUE,100)
         self.temp = Tile('Package temperature',GOLD,100)
@@ -215,10 +216,7 @@ class Dashboard(Gtk.Application):
     def finish_check(self):
         self.probe_timer = None
         self.switch.set_active(False)
-        results = [f'{name}  {sum(values)/len(values):.1f} fps'
-                   for name, values in self.probe_samples.items()]
-        self.waiting.set_text('Probe off  ·  Last check  ·  ' +
-                              ('  /  '.join(results) or 'No samples'))
+        self.waiting.set_text('Probe off  ·  Last check\n' + pacing_summary(self.probe_samples))
         return GLib.SOURCE_REMOVE
 
     def cancel_check(self):
@@ -282,7 +280,7 @@ class Dashboard(Gtk.Application):
         else:
             name, fps, late, worst, hz = fields
             if self.probe_timer is not None:
-                self.probe_samples.setdefault(name, []).append(float(fps))
+                self.probe_samples.setdefault(name, []).append((float(fps), int(late), float(worst)))
             self.readings[name] = time.monotonic(),(float(fps),int(late),float(worst),float(hz))
             if name not in self.displays:
                 self.waiting.set_visible(False)

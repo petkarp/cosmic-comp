@@ -15,5 +15,6 @@
     focus_ms: 100,
     live_resize: true, // Follow divider while waiting for client redraws
     reduce_motion: false, // Minimal duration and Scale
+    auto_battery_saver: true, // Follow UPower when unplugged
     battery_saver: false, // Manual 120 ms cap and Scale
 )

@@ -6,6 +6,30 @@ use std::{
     time::Duration,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ON_BATTERY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_on_battery(value: bool) {
+    ON_BATTERY.store(value, Ordering::Relaxed);
+}
+
+fn effective(mut prefs: Animations, on_battery: bool) -> Animations {
+    prefs.battery_saver |= prefs.auto_battery_saver && on_battery;
+    prefs
+}
+
+#[test]
+fn automatic_saver_preserves_manual_settings() {
+    let mut prefs = Animations::default();
+    assert!(effective(prefs, true).battery_saver);
+    assert!(!effective(prefs, false).battery_saver);
+    prefs.auto_battery_saver = false;
+    assert!(!effective(prefs, true).battery_saver);
+    prefs.battery_saver = true;
+    assert!(effective(prefs, false).battery_saver);
+}
+
 static CURRENT: LazyLock<RwLock<Animations>> = LazyLock::new(|| RwLock::new(Animations::default()));
 
 pub(super) fn set(value: Animations) {
@@ -13,7 +37,7 @@ pub(super) fn set(value: Animations) {
 }
 
 pub(crate) fn get() -> Animations {
-    *CURRENT.read().unwrap()
+    effective(*CURRENT.read().unwrap(), ON_BATTERY.load(Ordering::Relaxed))
 }
 
 pub(crate) fn duration(field: impl FnOnce(Animations) -> u32) -> Duration {

@@ -527,6 +527,7 @@ pub struct Animations {
     pub minimize_style: MinimizeStyle,
     pub reduce_motion: bool,
     pub battery_saver: bool,
+    pub auto_battery_saver: bool,
     pub live_resize: bool,
 }
 
@@ -561,6 +562,7 @@ impl Default for Animations {
             minimize_style: MinimizeStyle::Genie,
             reduce_motion: false,
             battery_saver: false,
+            auto_battery_saver: true,
             live_resize: true,
         }
     }

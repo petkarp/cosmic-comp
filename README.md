@@ -50,7 +50,9 @@ For example, to speed up opening and switch to a simpler minimize effect, use
   to wait for the client before moving the divider.
 - `reduce_motion` sets the configurable durations to 1 ms.
   `battery_saver` manually caps them at 120 ms. Both select Scale and
-  leave the system power profile unchanged.
+  leave the system power profile unchanged. By default, `auto_battery_saver`
+  applies the same cap and Scale while UPower reports battery use. Set it
+  to `false` for manual control. Plugging in preserves manual settings.
 - The separate [window replacement](#tiled-window-replacement) setting
   controls the delay before a closing tile starts to expand its neighbors.
 

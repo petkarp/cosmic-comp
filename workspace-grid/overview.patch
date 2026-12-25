@@ -318,10 +318,39 @@ index 937622d..b415781 100644
              if matches {
                  capture.start(&self.screencopy_state, &self.qh);
 diff --git a/src/backend/wayland/screencopy.rs b/src/backend/wayland/screencopy.rs
-index b9692e0..82c6d18 100644
+index b9692e0..b03d7a3 100644
 --- a/src/backend/wayland/screencopy.rs
 +++ b/src/backend/wayland/screencopy.rs
-@@ -21,6 +21,7 @@ pub struct ScreencopySession {
+@@ -16,11 +16,36 @@ use super::{AppData, Buffer, Capture, CaptureImage, Event};
+ // Number of buffers to swap between
+ const BUFFER_COUNT: usize = 2;
+
++fn preview_delay(grid: bool, first: bool, active: bool) -> std::time::Duration {
++    use std::time::Duration;
++    match (grid, first, active) {
++        (true, true, _) => crate::view::flight::DURATION,
++        (true, false, false) => Duration::from_millis(125),
++        _ => Duration::ZERO,
++    }
++}
++
++#[test]
++fn throttle_only_subsequent_background_grid_frames() {
++    use std::time::Duration;
++    assert_eq!(
++        preview_delay(true, true, false),
++        crate::view::flight::DURATION
++    );
++    assert_eq!(
++        preview_delay(true, false, false),
++        Duration::from_millis(125)
++    );
++    assert_eq!(preview_delay(true, false, true), Duration::ZERO);
++    assert_eq!(preview_delay(false, false, false), Duration::ZERO);
++}
++
+ pub struct ScreencopySession {
+     formats: Option<Formats>,
      // swapchain buffers
      buffers: Option<[Buffer; BUFFER_COUNT]>,
      session: CaptureSession,
@@ -329,7 +358,7 @@ index b9692e0..82c6d18 100644
      // Future signaled when buffer is signaled.
      // if triple buffer is used, will need more than one.
      release: Option<SubsurfaceBufferRelease>,
-@@ -46,6 +47,7 @@ impl ScreencopySession {
+@@ -46,6 +71,7 @@ impl ScreencopySession {
              formats: None,
              buffers: None,
              session,
@@ -337,22 +366,37 @@ index b9692e0..82c6d18 100644
              release: None,
          }
      }
-@@ -158,7 +160,14 @@ impl ScreencopyHandler for AppData {
+@@ -158,7 +184,29 @@ impl ScreencopyHandler for AppData {
          let conn = conn.clone();
          let release = session.release.take();
          let qh = qh.clone();
 +        // The first preview is ready now. Let the grid move that same
 +        // buffer before asking a live video/window for another frame.
-+        let hold = release.is_none() && self.capture_filter.all_workspace_windows;
++        let info = match &capture.source {
++            CaptureSource::Toplevel(toplevel) => self
++                .toplevel_info_state
++                .toplevels()
++                .find(|info| info.foreign_toplevel == *toplevel),
++            _ => None,
++        };
++        let filter = &self.capture_filter;
++        let active = info.is_none_or(|info| {
++            info.workspace.is_empty()
++                || info
++                    .workspace
++                    .iter()
++                    .any(|w| filter.toplevels_on_workspaces.contains(w))
++        });
++        let delay = preview_delay(filter.all_workspace_windows, release.is_none(), active);
 +        let generation = Arc::downgrade(&session.generation);
          self.thread_pool.spawn_ok(async move {
-+            if hold {
-+                async_io::Timer::after(crate::view::flight::DURATION).await;
++            if !delay.is_zero() {
++                async_io::Timer::after(delay).await;
 +            }
              if let Some(release) = release {
                  // Wait for buffer to be released by server
                  release.await;
-@@ -167,7 +176,10 @@ impl ScreencopyHandler for AppData {
+@@ -167,7 +215,10 @@ impl ScreencopyHandler for AppData {
              let Some(session) = session.as_mut() else {
                  return;
              };
@@ -364,6 +408,19 @@ index b9692e0..82c6d18 100644
          });
  
          // Clear `buffer_damage` for front buffer; accumulate for other buffers.
+@@ -195,11 +246,7 @@ impl ScreencopyHandler for AppData {
+             ),
+         };
+         match &capture.source {
+-            CaptureSource::Toplevel(toplevel) => {
+-                let info = self
+-                    .toplevel_info_state
+-                    .toplevels()
+-                    .find(|info| info.foreign_toplevel == *toplevel);
++            CaptureSource::Toplevel(_) => {
+                 if let Some(info) = info {
+                     self.send_event(Event::ToplevelCapture(info.foreign_toplevel.clone(), image))
+                 }
 diff --git a/src/main.rs b/src/main.rs
 index 9671265..de918c1 100644
 --- a/src/main.rs

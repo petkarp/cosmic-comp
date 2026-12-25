@@ -84,3 +84,29 @@ pub async fn init(conn: &Connection) -> anyhow::Result<PowerDaemonProxy<'static>
     proxy.0.introspect().await?;
     Ok(proxy)
 }
+
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower"
+)]
+trait PowerSource {
+    #[zbus(property)]
+    fn on_battery(&self) -> zbus::Result<bool>;
+}
+
+// Subscribe before reading the initial value so a simultaneous unplug is seen.
+// Only the effective animation settings change, never the saved file or CPU profile.
+pub(super) async fn watch_battery(conn: &Connection) -> zbus::Result<()> {
+    use crate::config::animations::set_on_battery;
+    use futures_util::StreamExt;
+
+    let source = PowerSourceProxy::new(conn).await?;
+    let mut changes = source.receive_on_battery_changed().await;
+    set_on_battery(source.on_battery().await?);
+    while let Some(change) = changes.next().await {
+        set_on_battery(change.get().await.unwrap_or(false));
+    }
+    set_on_battery(false);
+    Ok(())
+}

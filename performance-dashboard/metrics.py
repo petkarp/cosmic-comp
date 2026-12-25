@@ -140,3 +140,13 @@ class Sensors:
                       gpu_throttle=read(self.gt / 'throttle/status'))
         self.previous, self.total, self.idle, self.last = counts, total, idle, gpu
         return result
+
+
+def pacing_summary(samples):
+    lines = []
+    for name, reports in samples.items():
+        if reports:
+            fps, late, worst = zip(*reports)
+            lines.append(f'{name}  {sum(fps)/len(fps):.1f} fps  ·  '
+                         f'{sum(late)} late  ·  {max(worst):.1f} ms worst')
+    return '\n'.join(lines) or 'No samples'

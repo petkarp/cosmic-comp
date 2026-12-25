@@ -145,6 +145,12 @@ async fn init_session(state: &DBusState) -> zbus::Result<()> {
 
 async fn init_system(state: &DBusState) -> zbus::Result<()> {
     let conn = state.system_conn().await?.clone();
+    let power_conn = conn.clone();
+    state.spawn(async move {
+        if let Err(err) = power::watch_battery(&power_conn).await {
+            tracing::debug!(?err, "Automatic animation power saving unavailable");
+        }
+    });
     let evlh = state.0.evlh.clone();
     state.spawn(async move {
         if let Err(err) = power_hot_plug_task(conn, evlh).await {
