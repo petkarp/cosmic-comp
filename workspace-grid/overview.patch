@@ -422,7 +422,7 @@ index b9692e0..b03d7a3 100644
                      self.send_event(Event::ToplevelCapture(info.foreign_toplevel.clone(), image))
                  }
 diff --git a/src/main.rs b/src/main.rs
-index 9671265..de918c1 100644
+index 9671265..18ac6ef 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -64,7 +64,11 @@ struct CosmicWorkspacesConfig {
@@ -873,6 +873,18 @@ index 9671265..de918c1 100644
              iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                  key: Key::Named(Named::Escape),
                  ..
+@@ -1158,6 +1381,11 @@ impl Application for App {
+     }
+
+     fn view_window(&self, id: iced::window::Id) -> cosmic::Element<'_, Self::Message> {
++        // Destruction is asynchronous. A redraw after hide() has no closing
++        // clock or captures and would briefly restore the fully opaque grid.
++        if !self.visible {
++            return cosmic::widget::space::horizontal().into();
++        }
+         if let Some((surface, rectangle_track)) = self
+             .layer_surfaces
+             .get(&id)
 diff --git a/src/view/mod.rs b/src/view/mod.rs
 index ae2b727..b281b50 100644
 --- a/src/view/mod.rs

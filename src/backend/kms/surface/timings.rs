@@ -386,6 +386,18 @@ impl Timings {
         if !self.vrr && !interval.is_zero() && near_vblank {
             wait = wait.min(interval / 4);
         }
+        // A quiet output can need extra time to wake the GPU. After a
+        // skipped refresh keep a short batching window for related commits.
+        // Leave the presentation target and continuous animation cadence alone.
+        if !self.vrr
+            && !interval.is_zero()
+            && self.previous_frames.back().is_some_and(|frame| {
+                let last: Duration = frame.presentation_presented.into();
+                now.saturating_sub(last) >= interval + jitter
+            })
+        {
+            wait = wait.min(interval / 8);
+        }
         (target, wait)
     }
 
@@ -879,6 +891,40 @@ mod tests {
                     ms(period - 1).saturating_sub(ms(cost + 3))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn idle_wakeup_caps_only_the_wait_and_preserves_deadlines() {
+        let ms = Duration::from_millis;
+        for interval in [ms(10), Duration::from_nanos(16_666_667)] {
+            let mut t = fixed_refresh();
+            t.set_refresh_interval(Some(interval));
+            let last = ms(100);
+            for i in (0..SAMPLE_TIME_WINDOW as u32).rev() {
+                let end = last - interval * i;
+                t.previous_frames.push_back(Frame {
+                    render_start: (end - ms(5)).into(),
+                    render_duration_elements: Duration::ZERO,
+                    render_duration_draw: ms(2),
+                    presentation_submitted: (end - ms(3)).into(),
+                    presentation_presented: end.into(),
+                });
+            }
+            assert_eq!(t.next_frame(last), (last + interval, interval / 4));
+            assert_eq!(
+                t.next_frame(last + interval + ms(1)),
+                (last + interval * 2, interval / 8)
+            );
+            assert_eq!(
+                t.next_frame(last + interval * 6 - ms(1)),
+                (last + interval * 6, Duration::ZERO)
+            );
+            t.set_vrr(true);
+            assert_eq!(
+                t.next_frame(last + interval * 2),
+                (Duration::ZERO, Duration::ZERO)
+            );
         }
     }
 

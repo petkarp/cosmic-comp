@@ -20,6 +20,8 @@ fn main() {
     };
     let (mut early, mut stale, mut tight, mut late) = (0, 0, 0, 0);
     let mut last = Duration::ZERO;
+    let (mut idle, mut idle_wait_ns, mut idle_misses) = (0, 0u128, 0);
+    let jitter = (ns(interval) / 16).min(Duration::from_micros(750));
     let mut dropped = 0;
     let (mut frames, mut misses, mut close, mut wait_ns) = (0, 0, 0, 0u128);
     for line in std::io::stdin().lock().lines().skip(1) {
@@ -44,6 +46,11 @@ fn main() {
         // change to subsequent event arrival or actual presentation times.
         let submitted = now + wait + ns(v[9] - v[2]);
         if !target.is_zero() {
+            if !last.is_zero() && now.saturating_sub(last) >= ns(interval) + jitter {
+                idle += 1;
+                idle_wait_ns += wait.as_nanos();
+                idle_misses += usize::from(submitted > target);
+            }
             frames += 1;
             wait_ns += wait.as_nanos();
             misses += usize::from(submitted > target);
@@ -72,5 +79,6 @@ fn main() {
     println!(
         "frames={frames} submitted_after_target={misses} under_1ms={close} total_wait_ns={wait_ns}"
     );
+    println!("idle_frames={idle} idle_submitted_late={idle_misses} idle_wait_ns={idle_wait_ns}");
     println!("early={early} stale_targets={stale} under_1ms_slack={tight} submitted_late={late}");
 }
