@@ -82,6 +82,22 @@ pub use self::grabs::*;
 
 const CLOSE_REFLOW: Duration = Duration::from_millis(260);
 
+fn split_fade(elapsed: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / 0.110).min(1.);
+    t * t * (3. - 2. * t)
+}
+
+#[test]
+fn split_fade_is_monotonic_and_finishes_before_resize() {
+    assert_eq!(split_fade(Duration::ZERO), 0.);
+    let samples: Vec<_> = (0..=180)
+        .map(|ms| split_fade(Duration::from_millis(ms)))
+        .collect();
+    assert!(samples.windows(2).all(|a| a[0] <= a[1]));
+    assert_eq!(samples[55], 0.5);
+    assert_eq!(samples[110], 1.);
+}
+
 fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
     if duration.is_zero() {
         return 1.;
@@ -177,10 +193,20 @@ fn drag_dwell_tracks_one_candidate_and_cancels() {
     assert_eq!(layout_progress(DRAG_REFLOW / 2, DRAG_REFLOW), 0.5);
 }
 
+#[derive(Debug, Clone)]
+struct SplitPreview {
+    window: CosmicMapped,
+    old: Rectangle<i32, Local>,
+    horizontal: bool,
+    image: Arc<crate::shell::transition::Snapshot>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct TreeQueue {
     // No dead client or interactive placeholder in the live tree. Only the
     // removed split is retained, and any subsequent layout edit invalidates it.
+    // Only the tiles that shrink on a new split need their previous buffers.
+    split: Vec<SplitPreview>,
     pending_drop: Option<(Instant, TargetZone)>,
     vacancy: Option<(Instant, RestoreTilingState)>,
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
@@ -198,6 +224,7 @@ impl TreeQueue {
         duration: impl Into<Option<Duration>>,
         blocker: Option<TilingBlocker>,
     ) {
+        self.split.clear();
         self.pending_drop = None;
         self.vacancy = None;
         self.trees
@@ -434,6 +461,7 @@ impl TilingLayout {
         TilingLayout {
             focus_fade: Default::default(),
             queue: TreeQueue {
+                split: Vec::new(),
                 pending_drop: None,
                 vacancy: None,
                 trees: {
@@ -485,8 +513,66 @@ impl TilingLayout {
         {
             self.remap(window, None, Some(slot), Some(focus));
         } else {
+            let previous: Vec<_> = self
+                .mapped()
+                .filter(|(m, _)| {
+                    self.queue.trees.len() == 1 && m.is_window() && !m.is_maximized(true)
+                })
+                .map(|(m, rect)| (m.clone(), rect))
+                .collect();
             self.map(window, Some(focus), None);
+            for (mapped, old) in previous {
+                if let Some(new) = self.element_geometry(&mapped)
+                    && old.loc == new.loc
+                    && ((new.size.w < old.size.w && new.size.h == old.size.h)
+                        || (new.size.h < old.size.h && new.size.w == old.size.w))
+                {
+                    // Clone texture handles only. Keep the live preview intact for a rapid close.
+                    let snapshot = mapped
+                        .preview
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .snapshot_animation(false);
+                    if let Some(snapshot) = snapshot {
+                        self.queue.split.push(SplitPreview {
+                            window: mapped,
+                            old,
+                            horizontal: new.size.w < old.size.w,
+                            image: Arc::new(snapshot),
+                        });
+                    }
+                }
+            }
         }
+    }
+
+    pub(in crate::shell) fn split_backdrops(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<
+        Item = (
+            &crate::shell::transition::Snapshot,
+            Rectangle<i32, Local>,
+            f32,
+        ),
+    > {
+        let alpha = self
+            .queue
+            .animation_start
+            .map_or(0., |start| split_fade(now.saturating_duration_since(start)));
+        // Compensate for source-over blending. Two linear fades would expose
+        // the wallpaper most strongly in the middle of the handoff.
+        let opacity = (1. - alpha) / (1. - 0.85 * alpha);
+        self.queue.split.iter().filter_map(move |item| {
+            let m = &item.window;
+            if opacity <= 0. || !m.alive() || m.is_minimized() || m.is_maximized(true) {
+                return None;
+            }
+            let [right, bottom] = resize_edges(item.old, m.geometry().size);
+            let strip = if item.horizontal { right.1 } else { bottom.1 };
+            (!strip.is_empty()).then_some((item.image.as_ref(), strip, opacity))
+        })
     }
 
     fn finish_vacancy(&mut self) {
@@ -2630,6 +2716,7 @@ impl TilingLayout {
                 } else {
                     self.queue.origins.clear();
                 }
+                self.queue.split.clear();
                 let _ = self.queue.animation_start.take();
                 let _ = self.queue.trees.pop_front();
                 ready_trees -= 1;
@@ -4273,6 +4360,8 @@ impl TilingLayout {
 
         // all alive windows
         render_new_tree_windows(
+            &self.queue.split,
+            elapsed,
             &self.focus_fade,
             frame_time,
             reflow,
@@ -5548,6 +5637,8 @@ fn focus_reversal_keeps_brightness_and_stops() {
 }
 
 fn render_new_tree_windows<R>(
+    split: &[SplitPreview],
+    elapsed: Duration,
     focus_fade: &std::sync::Mutex<FocusFade<NodeId>>,
     frame_time: Instant,
     reflow: Option<spring::Frame<'_>>,
@@ -5779,6 +5870,20 @@ fn render_new_tree_windows<R>(
                 push(CosmicMappedRenderElement::Genie(lamp));
                 return;
             }
+            let alpha = if !split.is_empty()
+                && !is_overview
+                && motion == TileMotion::OpenOrRestore
+                && matches!(
+                    data,
+                    Data::Mapped {
+                        minimize_rect: None,
+                        ..
+                    }
+                ) {
+                split_fade(elapsed)
+            } else {
+                alpha
+            };
             let animating = motion != TileMotion::Still;
             if swap_desc.as_ref().map(|desc| &desc.node) == Some(&node_id)
                 || previous_focus.as_ref() == Some(&node_id)
@@ -5988,7 +6093,10 @@ fn render_new_tree_windows<R>(
                     },
                 );
 
-                if motion == TileMotion::Reflow && !is_overview {
+                if motion == TileMotion::Reflow
+                    && !is_overview
+                    && !split.iter().any(|item| &item.window == mapped)
+                {
                     let client = mapped.geometry().size;
                     if client.w < geo.size.w || client.h < geo.size.h {
                         let (r, g, b, _) = theme.bg_color().into_components();

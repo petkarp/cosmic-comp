@@ -1947,6 +1947,17 @@ impl Workspace {
                 &mut |elem| push(elem.into()),
             );
 
+            if alpha.is_none() {
+                for (image, strip, opacity) in self.tiling_layer.split_backdrops(frame_time) {
+                    image.draw_split(
+                        renderer.glow_renderer_mut(),
+                        output_scale,
+                        strip.as_logical().to_physical_precise_round(output_scale),
+                        opacity,
+                        |texture| push(WorkspaceRenderElement::Backdrop(texture)),
+                    );
+                }
+            }
             if let Some(alpha) = alpha {
                 push(
                     Into::<CosmicMappedRenderElement<R>>::into(BackdropShader::element(

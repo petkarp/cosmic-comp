@@ -39,7 +39,7 @@ pub(super) fn inset<C>(mut rect: Rectangle<i32, C>, progress: f32) -> Rectangle<
     rect
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Part {
     id: Id,
     context: ContextId<GlesTexture>,
@@ -52,7 +52,7 @@ struct Part {
     alpha: f32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Preview {
     parts: Vec<Part>,
     scale: f64,
@@ -258,6 +258,62 @@ impl Snapshot {
             Kind::Unspecified,
         ));
     }
+    // A translucent client would darken if its own image were drawn behind it.
+    // Sample only the strip vacated by its latest buffer, at native scale.
+    pub(super) fn draw_split(
+        &self,
+        renderer: &mut GlowRenderer,
+        scale: f64,
+        strip: Rectangle<i32, Physical>,
+        opacity: f32,
+        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
+    ) {
+        let context = renderer.context_id();
+        let state = self.preview.lock().unwrap();
+        let preview = &state.0;
+        if preview.scale != scale {
+            return;
+        }
+        for part in &preview.parts {
+            if part.context != context || part.rect.is_empty() {
+                continue;
+            }
+            let Some(rect) = part.rect.intersection(strip) else {
+                continue;
+            };
+            let size = rect
+                .size
+                .to_f64()
+                .to_logical(Scale::from(scale))
+                .to_i32_round();
+            if size.is_empty() {
+                continue;
+            }
+            let mut src = part
+                .src
+                .to_logical(1., part.transform, &part.texture.size().to_f64());
+            let ratio = src.size / part.rect.size.to_f64().to_logical(1.);
+            src.loc += (rect.loc - part.rect.loc)
+                .to_f64()
+                .to_logical(1.)
+                .upscale(ratio);
+            src.size = rect.size.to_f64().to_logical(1.).upscale(ratio);
+            push(TextureRenderElement::from_static_texture(
+                part.id.clone(),
+                context.clone(),
+                rect.loc.to_f64(),
+                part.texture.clone(),
+                1,
+                part.transform,
+                Some(part.alpha * opacity),
+                Some(src),
+                Some(size),
+                None,
+                Kind::Unspecified,
+            ));
+        }
+    }
+
     pub(super) fn draw(
         &self,
         frame_time: Instant,
