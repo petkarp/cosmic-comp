@@ -11,6 +11,7 @@ pub(crate) const DURATION: Duration = Duration::from_millis(200);
 pub type Opening = Arc<OnceLock<Instant>>;
 
 pub struct Flight {
+    pub layout_size: Option<cosmic::iced::Size>,
     pub stationary: bool,
     pub refresh_mhz: i32,
     pub start: Rectangle,
@@ -201,4 +202,52 @@ fn hover_reverses_without_jumping_or_running_at_rest() {
     assert_eq!(hover.value, value);
     assert!(!hover.advance(mid + Duration::from_millis(130)));
     assert_eq!(hover.value, 0.);
+}
+
+/// Only animate changed desktop rectangles while the overview is open.
+#[derive(Clone, Debug)]
+pub(crate) struct Reflow {
+    pub from: Rectangle,
+    pub start: Instant,
+}
+
+impl Reflow {
+    const DURATION: Duration = Duration::from_millis(140);
+
+    pub fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= Self::DURATION
+    }
+
+    pub fn sample(&self, target: Rectangle, now: Instant) -> Rectangle {
+        let elapsed = now
+            .saturating_duration_since(self.start)
+            .min(Self::DURATION);
+        bounds(
+            self.from,
+            target,
+            DURATION.mul_f32(elapsed.as_secs_f32() / Self::DURATION.as_secs_f32()),
+        )
+    }
+}
+
+#[test]
+fn restored_tile_reverses_from_visible_size() {
+    let start = Instant::now();
+    let half = Rectangle {
+        width: 800.,
+        height: 450.,
+        ..Default::default()
+    };
+    let full = Rectangle {
+        height: 900.,
+        ..half
+    };
+    let grow = Reflow { from: half, start };
+    let now = start + Duration::from_millis(50);
+    let from = grow.sample(full, now);
+    assert!(half.height < from.height && from.height < full.height);
+    let shrink = Reflow { from, start: now };
+    assert_eq!(shrink.sample(half, now), from);
+    assert_eq!(shrink.sample(half, now + Reflow::DURATION), half);
+    assert!(shrink.finished(now + Reflow::DURATION));
 }

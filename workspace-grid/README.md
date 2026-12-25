@@ -22,8 +22,21 @@ in place. A translucent black layer dims the wallpaper by 25%. Hover over
 a preview to reveal its close button. Desktop slots grow by up to 1.5%
 on hover, capped at eight pixels to protect neighboring previews.
 
-If coordinates are missing
-or the slots would be too small to use, it falls back to compact rows.
+If coordinates are missing or the slots would be too small to use, the grid
+falls back to compact rows.
+
+By default, minimized windows are excluded from previews, counts and window
+captures in both views. Restore them from the dock. When a visible tile
+changes size, its preview follows the new layout over 140 ms.
+
+To include minimized windows, set the following file to `true`. Grid reads
+it each time you open the overview. Set it to `false` to hide them again.
+
+```sh
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/io.github.petkarp.WorkspaceGrid/v1"
+mkdir -p "$dir"
+echo true > "$dir/show_minimized"
+```
 
 The grid requests window previews for all workspaces while open. It skips
 the desktop thumbnails used by the single-workspace sidebar. Closing the

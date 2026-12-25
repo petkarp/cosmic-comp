@@ -54,7 +54,7 @@ index 5b41e1c5..8c1a2325 100644
  }
  
 diff --git a/winit/src/platform_specific/wayland/subsurface_widget.rs b/winit/src/platform_specific/wayland/subsurface_widget.rs
-index dbecc52d..4314662c 100644
+index dbecc52d..e14b8825 100644
 --- a/winit/src/platform_specific/wayland/subsurface_widget.rs
 +++ b/winit/src/platform_specific/wayland/subsurface_widget.rs
 @@ -29,6 +29,7 @@ use cctk::sctk::{
@@ -477,15 +477,25 @@ index dbecc52d..4314662c 100644
      pub buffer: SubsurfaceBuffer,
      pub bounds: Rectangle<f32>,
      pub alpha: f32,
-@@ -784,6 +1075,7 @@ pub(crate) fn remove_iced_subsurface(surface: &WlSurface) {
+@@ -784,6 +1075,8 @@ pub(crate) fn remove_iced_subsurface(surface: &WlSurface) {
  
  #[must_use]
  pub struct Subsurface {
++    layout_size: Option<Size>,
 +    motion: Option<Motion>,
      buffer: SubsurfaceBuffer,
      width: Length,
      height: Length,
-@@ -848,10 +1140,39 @@ where
+@@ -817,7 +1110,7 @@ where
+             }
+             _ => (self.buffer.width(), self.buffer.height()),
+         };
+-        let buffer_size = Size::new(width as f32, height as f32);
++        let buffer_size = self.layout_size.unwrap_or(Size::new(width as f32, height as f32));
+
+         // TODO apply transform
+         let raw_size = limits.resolve(self.width, self.height, buffer_size);
+@@ -848,10 +1141,39 @@ where
          _cursor: mouse::Cursor,
          _viewport: &Rectangle,
      ) {
@@ -525,18 +535,25 @@ index dbecc52d..4314662c 100644
                  buffer: self.buffer.clone(),
                  bounds: layout.bounds(),
                  alpha: self.alpha,
-@@ -866,6 +1187,7 @@ impl Subsurface {
+@@ -866,6 +1188,8 @@ impl Subsurface {
      pub fn new(buffer: SubsurfaceBuffer) -> Self {
          Self {
              buffer,
++            layout_size: None,
 +            motion: None,
              // Matches defaults of image widget
              width: Length::Shrink,
              height: Length::Shrink,
-@@ -876,6 +1198,11 @@ impl Subsurface {
+@@ -876,6 +1200,17 @@ impl Subsurface {
          }
      }
  
++    /// Logical geometry can change independently of the capture buffer.
++    pub fn layout_size(mut self, size: Option<Size>) -> Self {
++        self.layout_size = size;
++        self
++    }
++
 +    pub fn motion(mut self, motion: Option<Motion>) -> Self {
 +        self.motion = motion;
 +        self

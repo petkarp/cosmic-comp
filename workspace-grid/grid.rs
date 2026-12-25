@@ -88,6 +88,7 @@ fn flight_for(
     start: Option<iced::Rectangle>,
 ) -> flight::Flight {
     flight::Flight {
+        layout_size: None,
         stationary: start.is_none(),
         start: start.unwrap_or_default(),
         refresh_mhz,
@@ -122,7 +123,8 @@ fn card<'a>(
         .0
         .iter()
         .filter(|t| {
-            t.info.workspace.contains(handle)
+            app.capture_filter.includes_window(&t.info)
+                && t.info.workspace.contains(handle)
                 && (workspace.outputs.len() == 1 || t.info.output.contains(output))
         })
         .collect();
@@ -136,6 +138,7 @@ fn card<'a>(
             .filter(|g| g.width > 0 && g.height > 0);
         position_key(rect.map(|g| (g.x, g.y)))
     });
+    let now = std::time::Instant::now();
     let desktop = app
         .outputs
         .iter()
@@ -143,15 +146,7 @@ fn card<'a>(
         .and_then(|o| {
             let rects = windows
                 .iter()
-                .map(|t| {
-                    let g = t.info.geometry.get(output)?;
-                    (g.width > 0 && g.height > 0).then_some(iced::Rectangle {
-                        x: g.x as f32,
-                        y: g.y as f32,
-                        width: g.width as f32,
-                        height: g.height as f32,
-                    })
-                })
+                .map(|t| t.preview_rect(output, now))
                 .collect::<Option<Vec<_>>>()?;
             Some((iced::Size::new(o.width as f32, o.height as f32), rects))
         });
@@ -172,8 +167,12 @@ fn card<'a>(
                     width: g.width as f32,
                     height: g.height as f32,
                 });
-            let flight =
-                (!dragged && t.img.is_some()).then(|| flight_for(app, surface, refresh_mhz, start));
+            let flight = (!dragged && t.img.is_some()).then(|| {
+                let mut flight = flight_for(app, surface, refresh_mhz, start);
+                // Frame delivery and geometry notifications can arrive in either order.
+                flight.layout_size = t.preview_rect(output, now).map(|rect| rect.size());
+                flight
+            });
             toplevel_previews_entry(t, dragged, true, flight, id, tracker)
         })
         .collect();
