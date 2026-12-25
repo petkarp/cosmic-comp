@@ -566,6 +566,25 @@ impl Workspace {
             || query.dirty(&self.dirty)
     }
 
+    // Finish configure queues and release snapshots on the main loop, even
+    // when nothing on the display needs another presentation. Only the front
+    // closing snapshot can retire. Later entries must not arm a past deadline.
+    pub(super) fn hidden_animation_deadline(&self) -> Option<Instant> {
+        self.tiling_layer
+            .animation_deadline()
+            .into_iter()
+            .chain(self.floating_layer.animation_deadline())
+            .chain(self.restoring.as_ref().map(|(_, anim)| anim.deadline()))
+            .chain(self.closing.front().map(|anim| anim.deadline()))
+            .chain(self.fullscreen_surfaces.iter().flat_map(|f| {
+                f.start_at
+                    .into_iter()
+                    .chain(f.ended_at)
+                    .map(|start| start + FULLSCREEN_ANIMATION_DURATION)
+            }))
+            .min()
+    }
+
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
         if self.restoring.as_ref().is_some_and(|(m, animation)| {
             !animation.running() || !m.alive() || m.is_maximized(true) || m.is_minimized()

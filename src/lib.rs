@@ -222,11 +222,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
 
         {
             let shell = state.common.shell.read();
-            let deadline = shell
-                .workspaces
-                .spaces()
-                .filter_map(|space| space.tiling_layer.next_layout_deadline())
-                .min();
+            let deadline = shell.workspaces.next_layout_deadline();
             if layout_timer.map(|(at, _)| at) != deadline {
                 if let Some((_, token)) = layout_timer.take() {
                     state.common.event_loop_handle.remove(token);

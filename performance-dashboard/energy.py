@@ -3,6 +3,7 @@
 import csv
 import os
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from metrics import read
@@ -32,6 +33,34 @@ class Recording:
         self.last = None
         self.joules = self.seconds = 0.0
 
+        # Counter intervals use CLOCK_MONOTONIC, independently of BAT0.
+        self.start = time.monotonic()
+        self.counters = {}
+
+    def add_counters(self, end, package, platform):
+        for name, interval in [('package', package), ('platform', platform)]:
+            if interval == '-':
+                continue
+            start, delta = interval.split(',')
+            start = float(start)
+            last, seconds, microjoules = self.counters.get(name, (self.start, 0., 0))
+            # Only include complete intervals inside this recording. Never
+            # integrate stale readings again when the UI refreshes.
+            if start >= last and 0 < end - start < 4:
+                self.counters[name] = end, seconds + (end - start), microjoules + int(delta)
+
+    def summary(self):
+        if self.seconds and (not self.counters or (self.last and self.last[1] is not None)):
+            name, joules, seconds = 'Battery', self.joules, self.seconds
+        elif self.counters:
+            key = 'platform' if 'platform' in self.counters else 'package'
+            _, seconds, microjoules = self.counters[key]
+            name, joules = key.title(), microjoules / 1e6
+        else:
+            return 'Recording  ·  waiting for energy samples'
+        return (f'{name}  ·  {joules:.0f} J  ·  {joules/3600:.3f} Wh  ·  '
+                f'{joules/seconds:.2f} W avg')
+
     def append(self, now, sample, **metrics):
         power = sample['battery_W']
         if self.last:
@@ -44,6 +73,10 @@ class Recording:
         row = dict(local_time=datetime.now().astimezone().isoformat(), **sample,
                    discharge_s=round(self.seconds, 3), battery_J=round(self.joules, 3),
                    battery_Wh=round(self.joules/3600, 6), **metrics)
+        for name in ('package', 'platform'):
+            counter = self.counters.get(name)
+            row[name + '_s'] = round(counter[1], 3) if counter else None
+            row[name + '_J'] = counter[2] / 1e6 if counter else None
         if self.writer is None:
             self.writer = csv.DictWriter(self.file, fieldnames=row)
             self.writer.writeheader()

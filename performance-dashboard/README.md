@@ -26,7 +26,9 @@ energy reader. There is no background service or telemetry upload.
   codec cycles across visible clients belonging to your user, deduplicated
   by DRM client. Clients are rediscovered every ten seconds. These values
   can omit work from inaccessible clients and combine multiple engines.
-  Codec activity includes both encoding and decoding.
+  The compositor percentage is the subset of render activity attributed to
+  `cosmic-comp` by process name. It is included in the total. The CSV column
+  is `compositor_gpu_pct`. Codec activity includes both encoding and decoding.
 - Camera input shows the negotiated format of the first active PipeWire
   V4L2 source, checked about every five seconds. No camera frames or audio
   are opened. Actual resolution sent to other callers may differ.
@@ -62,6 +64,13 @@ Hover over the summary for the path. **Stop recording** or close the window
 to finish. Battery discharge uses BAT0 directly and requires no authentication.
 Optional Intel readings appear in separate columns. The three power readings
 overlap and should never be summed.
+
+With **Enable watts** active, the CSV includes separate `package_J` and
+`platform_J` totals. Each sums complete Intel counter intervals inside the
+recording, excluding missing or invalid readings. The corresponding
+`package_s` and `platform_s` columns give the time covered. A blank
+energy value means no complete reading is available. The live summary
+prefers battery discharge when available, then platform, then package.
 
 Battery joules integrate successive discharge power readings using elapsed
 time and the trapezoidal rule. The average covers valid discharge intervals

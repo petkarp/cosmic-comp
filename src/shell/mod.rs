@@ -554,6 +554,33 @@ fn merge_workspaces(
 */
 
 impl WorkspaceSet {
+    fn needs_frames(&self, index: usize, workspace: &Workspace) -> bool {
+        use crate::wayland::handlers::image_copy_capture::SessionHolder;
+        index == self.active
+            || self
+                .previously_active
+                .is_some_and(|(previous, _)| previous == index)
+            || workspace.has_sessions()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.workspaces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, workspace)| {
+                let layout = workspace.tiling_layer.next_layout_deadline();
+                if self.needs_frames(index, workspace) {
+                    layout
+                } else {
+                    layout
+                        .into_iter()
+                        .chain(workspace.hidden_animation_deadline())
+                        .min()
+                }
+            })
+            .min()
+    }
+
     fn animation_requested(&self, query: AnimationQuery, shared: bool, zoom_enabled: bool) -> bool {
         shared
             || self
@@ -564,7 +591,10 @@ impl WorkspaceSet {
             || self
                 .workspaces
                 .iter()
-                .any(|workspace| workspace.animation_requested(query))
+                .enumerate()
+                .any(|(index, workspace)| {
+                    self.needs_frames(index, workspace) && workspace.animation_requested(query)
+                })
             || (zoom_enabled
                 && self
                     .output
@@ -1531,6 +1561,13 @@ impl Workspaces {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Output, &mut WorkspaceSet)> {
         self.sets.iter_mut()
+    }
+
+    pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {
+        self.sets
+            .values()
+            .filter_map(WorkspaceSet::next_deadline)
+            .min()
     }
 
     pub fn spaces(&self) -> impl Iterator<Item = &Workspace> {
@@ -5623,6 +5660,16 @@ mod animation_tests {
         let external = make_set("DP-4");
         let schedule =
             |set: &WorkspaceSet| set.animation_requested(AnimationQuery::Schedule, false, false);
+        // An invisible workspace keeps its final damage until visible. The
+        // previous workspace still needs frames during a paused swipe.
+        laptop.workspaces[1].dirty.store(true, Ordering::Release);
+        assert!(!schedule(&laptop));
+        assert!(!laptop.animation_requested(AnimationQuery::Inspect, false, false));
+        assert!(laptop.next_deadline().is_none());
+        assert!(laptop.workspaces[1].dirty.load(Ordering::Acquire));
+        laptop.previously_active = Some((1, WorkspaceDelta::new_gesture(true)));
+        assert!(schedule(&laptop));
+        assert!(!schedule(&laptop));
         laptop.previously_active = Some((1, WorkspaceDelta::Shortcut(Instant::now())));
         assert!(schedule(&laptop));
         assert!(!schedule(&external));

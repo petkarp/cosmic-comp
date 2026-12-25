@@ -159,6 +159,10 @@ pub(super) struct Snapshot {
     preview: Mutex<(Preview, bool)>,
 }
 impl Snapshot {
+    pub(super) fn deadline(&self) -> Instant {
+        self.start + self.duration()
+    }
+
     pub(super) fn running(&self) -> bool {
         self.start.elapsed() < self.duration()
     }

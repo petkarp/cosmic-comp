@@ -251,7 +251,7 @@ class Dashboard(Gtk.Application):
             self.power_state = 'Waiting for authorization'
             button.set_label('Cancel')
             self.spawn('watts',['pkexec','--disable-internal-agent','/usr/bin/python3',
-                                '-I','-S','-u','-c',READER])
+                                '-I','-S','-u','-c',READER,'--energy'])
 
     def spawn(self, key, command):
         try:
@@ -274,7 +274,9 @@ class Dashboard(Gtk.Application):
             return
         fields = line.split()
         if key == 'watts':
-            self.readings['watts'] = (time.monotonic(),[None if v=='-' else float(v) for v in fields])
+            self.readings['watts'] = (time.monotonic(),[None if v=='-' else float(v) for v in fields[:2]])
+            if self.recording and len(fields) == 5:
+                self.recording.add_counters(float(fields[2]), fields[3], fields[4])
             self.power_state = 'Intel RAPL'
             self.button.set_label('Disable watts')
         else:
@@ -365,8 +367,11 @@ class Dashboard(Gtk.Application):
         if now-stamp>3:
             watts=psys=None
         self.power.set(watts,fmt(watts,' W',1),self.power_state)
-        self.gpu.set(m['gpu'],fmt(m['gpu'],'%',1),fmt(m['gpu_clock'],' MHz')+
-                     ('  ·  throttled' if m['gpu_throttle'] else '  ·  Intel Xe'),bool(m['gpu_throttle']))
+        detail = 'Compositor ' + fmt(m.get('compositor_gpu'), '%', 1)
+        if m['gpu_throttle']:
+            detail += '  ·  throttled'
+        self.gpu.set(m['gpu'],fmt(m['gpu'],'%',1),fmt(m['gpu_clock'],' MHz') +
+                     '  ·  ' + detail, bool(m['gpu_throttle']))
         if cam is not None:
             self.fields['Camera input'].set_text(cam)
         self.fields['Platform power'].set_text(fmt(psys,' W',1))
@@ -375,13 +380,10 @@ class Dashboard(Gtk.Application):
             try:
                 session.append(stamp_boot, bat, package_W=watts, platform_W=psys,
                                cpu_pct=m['cpu'], gpu_pct=m['gpu'], video_pct=m['video'],
+                               compositor_gpu_pct=m.get('compositor_gpu'),
                                temp_C=m['temp'], fan_rpm=m['fan'], throttle_events=m['throttle'],
                                probe=self.switch.get_active())
-                if session.seconds:
-                    self.summary.set_text(f'Battery  ·  {session.joules:.0f} J  ·  '
-                        f'{session.joules/3600:.3f} Wh  ·  {session.joules/session.seconds:.2f} W avg')
-                else:
-                    self.summary.set_text('Recording  ·  waiting for discharge samples')
+                self.summary.set_text(session.summary())
             except OSError as error:
                 self.record_click(self.record_button)
                 self.summary.set_text(f'CSV error  ·  {error.strerror}')

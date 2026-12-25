@@ -1535,6 +1535,13 @@ impl FloatingLayout {
         query.dirty(&self.dirty) || !self.animations.is_empty()
     }
 
+    pub(crate) fn animation_deadline(&self) -> Option<Instant> {
+        self.animations
+            .values()
+            .map(|anim| *anim.start() + anim.duration())
+            .min()
+    }
+
     pub fn update_animation_state(&mut self) {
         let was_empty = self.animations.is_empty();
         self.animations

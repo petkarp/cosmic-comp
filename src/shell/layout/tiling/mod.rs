@@ -523,6 +523,32 @@ pub struct RestoreTilingState {
     pub sizes: Vec<i32>,
 }
 
+#[test]
+fn hidden_layout_retires_at_its_deadline_without_a_render() {
+    use smithay::output::{PhysicalProperties, Subpixel};
+    let output = Output::new(
+        "test".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "test".into(),
+            model: "test".into(),
+            serial_number: "test".into(),
+        },
+    );
+    let mut layout = TilingLayout::new(Default::default(), Default::default(), &output);
+    assert!(layout.animation_deadline().is_none());
+    layout.queue.push_tree(Tree::new(), CLOSE_REFLOW, None);
+    layout.update_animation_state();
+    let start = layout.queue.animation_start.unwrap();
+    let duration = playback_duration(CLOSE_REFLOW);
+    assert_eq!(layout.animation_deadline(), Some(start + duration));
+    layout.queue.animation_start = Some(start - duration);
+    layout.update_animation_state();
+    assert!(layout.animation_deadline().is_none());
+    assert_eq!(layout.queue.trees.len(), 1);
+}
+
 impl TilingLayout {
     pub fn new(
         theme: cosmic::Theme,
@@ -2674,6 +2700,11 @@ impl TilingLayout {
             (Some(_), 2) => self.queue.trees[1].1 == DRAG_REFLOW,
             _ => false,
         }
+    }
+
+    pub(crate) fn animation_deadline(&self) -> Option<Instant> {
+        let start = self.queue.animation_start?;
+        Some(start + playback_duration(self.queue.trees.get(1)?.1))
     }
 
     pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {

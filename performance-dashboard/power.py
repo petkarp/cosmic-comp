@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run only this fixed reader under polkit, never the UI or a user-supplied path."""
 READER = r'''
-import os, pwd, select, time
+import os, pwd, select, sys, time
 uid = int(os.environ['PKEXEC_UID'])
 gid = pwd.getpwuid(uid).pw_gid
 sensors = []
@@ -24,6 +24,7 @@ last = {}
 while not select.select([0], [], [], 0)[0]:
     now = time.monotonic()
     watts = ['-', '-']
+    intervals = ['-', '-']
     for number, fd, maximum in sensors:
         try:
             energy = int(os.pread(fd, 64, 0))
@@ -33,10 +34,14 @@ while not select.select([0], [], [], 0)[0]:
                 power = diff / 1e6 / (now - start)
                 if 0 < power < 500 and now-start < 4:
                     watts[number] = '%.3f' % power
+                    intervals[number] = f'{start},{diff}'
             last[number] = (energy, now)
         except (OSError, ValueError):
             last.pop(number, None)
-    print(*watts, flush=True)
+    if sys.argv[1:] == ['--energy']:
+        print(*watts, now, *intervals, flush=True)
+    else:
+        print(*watts, flush=True)
     if select.select([0], [], [], 1)[0]:
         break
 '''

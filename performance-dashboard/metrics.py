@@ -81,6 +81,18 @@ def gpu_files():
     return clients
 
 
+def compositor_clients(files):
+    """Select COSMIC render clients during discovery, outside the sampling loop."""
+    clients = set()
+    for key, path in files.items():
+        try:
+            if (path.parents[1] / 'comm').read_text().strip() == 'cosmic-comp':
+                clients.add(key)
+        except OSError:
+            continue
+    return clients
+
+
 def cycles(files):
     result = {}
     for key, path in files.items():
@@ -117,6 +129,7 @@ class Sensors:
         self.previous = throttle_totals(self.paths)
         self.total, self.idle = ticks()
         self.files = {}
+        self.compositor = set()
         self.last = {}
         self.refresh = 0
 
@@ -124,8 +137,10 @@ class Sensors:
         now = time.monotonic()
         if now >= self.refresh:
             self.files = gpu_files()
+            self.compositor = compositor_clients(self.files)
             self.refresh = now + (30 if on_battery else 10)
         gpu = cycles(self.files)
+        comp = {key: value for key, value in gpu.items() if key[0] in self.compositor}
         counts = throttle_totals(self.paths)
         total, idle = ticks()
         cpu = 100 * (1 - (idle - self.idle) / max(total - self.total, 1))
@@ -135,6 +150,7 @@ class Sensors:
                       temp=temp / 1000 if temp is not None else None,
                       throttle=throttle_delta(self.previous, counts),
                       gpu=utilization(self.last, gpu, 'rcs'),
+                      compositor_gpu=utilization(self.last, comp, 'rcs'),
                       video=utilization(self.last, gpu, 'vcs'),
                       gpu_clock=read(self.gt / 'act_freq'),
                       gpu_throttle=read(self.gt / 'throttle/status'))

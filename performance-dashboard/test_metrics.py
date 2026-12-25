@@ -21,6 +21,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(throttle_delta({0: 10, 1: 20}, {0: 12, 1: 22}), 2)
         self.assertIsNone(throttle_delta({0: 10}, {0: 2}))
 
+    def test_compositor_clients(self):
+        from metrics import compositor_clients
+        with tempfile.TemporaryDirectory() as root:
+            files = {}
+            for pid, name in enumerate(['cosmic-comp', 'cosmic-term', None]):
+                path = Path(root, str(pid))
+                path.mkdir()
+                if name:
+                    (path/'comm').write_text(name + '\n')
+                files[pid] = path/'fdinfo'/'3'
+            self.assertEqual(compositor_clients(files), {0})
+
     def test_cycles(self):
         a = {(1,'vcs'): (30,100), (2,'vcs'): (50,100)}
         b = {(1,'vcs'): (35,200), (2,'vcs'): (53,200)}
@@ -48,17 +60,44 @@ class Tests(unittest.TestCase):
                 (d/name).write_text(value)
             script = READER.replace('/sys/class/powercap',root)
             script = script.replace("int(os.environ['PKEXEC_UID'])",'os.getuid()').replace('os.setgroups([])','pass')
-            with subprocess.Popen([sys.executable,'-I','-S','-u','-c',script],stdin=subprocess.PIPE,
+            with subprocess.Popen([sys.executable,'-I','-S','-u','-c',script,'--energy'],stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,text=True) as child:
-                self.assertEqual(child.stdout.readline().strip(),'- -')
+                first = child.stdout.readline().split()
+                self.assertEqual(first[:2], ['-', '-'])
                 (d/'energy_uj').write_text('2000000')
-                watts,psys=child.stdout.readline().split()
+                watts,psys,end,package,platform=child.stdout.readline().split()
+                self.assertEqual(package, first[2] + ',12000000')
+                self.assertEqual(platform, '-')
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=2),0)
                 self.assertEqual(psys,'-')
                 self.assertAlmostEqual(float(watts),12,delta=1)
 
 class EnergyTests(unittest.TestCase):
+    def test_counter_intervals(self):
+        import csv
+        from energy import Recording
+        with tempfile.TemporaryDirectory() as root:
+            r = Recording(Path(root))
+            r.start = 10
+            r.add_counters(10.5, '9.5,10000000', '-')
+            r.append(10.5, dict(battery_W=None))
+            r.add_counters(12, '10.5,12000000', '10.5,18000000')
+            r.add_counters(12, '10.5,12000000', '10.5,18000000')
+            r.add_counters(17, '12,50000000', '-')
+            r.add_counters(18, '17,7000000', '-')
+            r.append(18, dict(battery_W=None))
+            self.assertIn('Platform  ·  18 J', r.summary())
+            self.assertIn('12.00 W avg', r.summary())
+            r.close()
+            with open(r.file.name) as f:
+                first, last = csv.DictReader(f)
+            self.assertEqual(first['package_J'], '')
+            self.assertEqual(float(last['package_J']), 19)
+            self.assertEqual(float(last['package_s']), 2.5)
+            self.assertEqual(float(last['platform_J']), 18)
+            self.assertEqual(float(last['platform_s']), 1.5)
+
     def test_discharge_only(self):
         from energy import battery
         with tempfile.TemporaryDirectory() as root:
