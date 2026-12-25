@@ -278,6 +278,7 @@ pub enum Data {
     Group {
         orientation: Orientation,
         sizes: Vec<i32>,
+        split_basis: Option<Arc<[i32]>>,
         last_geometry: Rectangle<i32, Local>,
         alive: Arc<()>,
         pill_indicator: Option<PillIndicator>,
@@ -300,10 +301,66 @@ pub enum PlaceholderType {
     DropZone,
 }
 
+// Keep a lossless reference across display, scale and panel changes. If a
+// divider or membership changed, the current layout becomes the new basis.
+fn rescale_split(sizes: &mut [i32], basis: &mut Option<Arc<[i32]>>, previous: i32, next: i32) {
+    let total: i32 = sizes.iter().sum();
+    if sizes.is_empty() || next <= 0 || total <= 0 {
+        return;
+    }
+    if previous == next {
+        // Preserve the usual odd-pixel remainder on the last child.
+        *sizes.last_mut().unwrap() += next - total;
+        return;
+    }
+    // Round shared edges instead of accumulating rounding error in the last tile.
+    fn project(source: &[i32], length: i32) -> impl Iterator<Item = i32> + '_ {
+        let total: i64 = source.iter().copied().map(i64::from).sum();
+        let mut edge = 0;
+        let mut used = 0;
+        source.iter().map(move |size| {
+            edge += i64::from(*size) * i64::from(length);
+            let end = ((edge + total / 2) / total) as i32;
+            let size = end - used;
+            used = end;
+            size
+        })
+    }
+    if basis
+        .as_ref()
+        .is_none_or(|source| !project(source, previous).eq(sizes.iter().copied()))
+    {
+        *basis = Some(Arc::from(&*sizes));
+    }
+    for (size, projected) in sizes.iter_mut().zip(project(basis.as_ref().unwrap(), next)) {
+        *size = projected;
+    }
+}
+
+#[test]
+fn uneven_dividers_survive_repeated_docking_and_panel_changes() {
+    let original = [1373, 1040, 1411];
+    let mut sizes = original;
+    let mut basis = None;
+    for _ in 0..50 {
+        for (from, to) in [(3824, 1904), (1904, 1241), (1241, 3840), (3840, 3824)] {
+            rescale_split(&mut sizes, &mut basis, from, to);
+            assert_eq!(sizes.iter().sum::<i32>(), to);
+        }
+        assert_eq!(sizes, original);
+    }
+    rescale_split(&mut sizes, &mut basis, 3824, 1904);
+    sizes = [400, 500, 1004];
+    rescale_split(&mut sizes, &mut basis, 1904, 3824);
+    rescale_split(&mut sizes, &mut basis, 3824, 1904);
+    assert_eq!(sizes, [400, 500, 1004]);
+}
+
 impl Data {
     fn new_group(orientation: Orientation, geo: Rectangle<i32, Local>) -> Data {
         Data::Group {
             orientation,
+            split_basis: None,
             sizes: vec![
                 match orientation {
                     Orientation::Vertical => geo.size.w / 2,
@@ -421,6 +478,7 @@ impl Data {
             Data::Group {
                 orientation,
                 sizes,
+                split_basis,
                 last_geometry,
                 ..
             } => {
@@ -433,17 +491,7 @@ impl Data {
                     Orientation::Vertical => geo.size.w,
                 };
 
-                sizes.iter_mut().for_each(|len| {
-                    *len = (((*len as f64) / (previous_length as f64)) * (new_length as f64))
-                        .round() as i32;
-                });
-                let sum: i32 = sizes.iter().sum();
-
-                // fix rounding issues
-                if sum != new_length {
-                    let diff = new_length - sum;
-                    *sizes.last_mut().unwrap() += diff;
-                }
+                rescale_split(sizes, split_basis, previous_length, new_length);
                 *last_geometry = geo;
             }
             Data::Mapped { last_geometry, .. } | Data::Placeholder { last_geometry, .. } => {
@@ -4864,6 +4912,7 @@ where
                     sizes,
                     alive,
                     pill_indicator,
+                    ..
                 } => {
                     let render_active_child = if let Some(focused_id) = focused.as_ref() {
                         !has_potential_groups

@@ -1,6 +1,28 @@
 # cosmic-comp
 Compositor for the COSMIC desktop environment
 
+## Monitor reconnection
+
+Within a login session, unplugging a monitor moves its workspaces to the
+built-in display when available. Reconnecting the monitor returns those
+workspaces, including their tiled windows and minimized windows. COSMIC
+uses the monitor identity reported by the display and the connector name
+to distinguish matching displays. Without a display identity, reconnect
+on the same port.
+
+- In Global mode, the active row is shared. The compositor realigns the
+  surviving rows on both displays, including gaps left by empty cells.
+- In Output Bound mode, each display keeps its own active workspace.
+- Tile splits retain their proportions across changes in screen size.
+  Dragging a divider while undocked establishes new proportions.
+- Focus returns to the saved window if it is still available in the
+  workspace. Closing a window, minimizing it or moving it away takes
+  precedence. Explicitly moving a workspace resets its monitor history.
+
+This works with live workspaces. It does not relaunch applications after
+logout. Windows pinned across all workspaces use the separate sticky layer
+and stay on the fallback display.
+
 ## Live animation settings
 
 Copy [the editable example](examples/animations) to

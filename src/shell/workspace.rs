@@ -81,7 +81,7 @@ pub fn random_workspace_id() -> String {
     format!("{:x}", id)
 }
 
-fn output_match_for_output(output: &Output) -> OutputMatch {
+pub(super) fn output_match_for_output(output: &Output) -> OutputMatch {
     OutputMatch {
         name: output.name(),
         edid: output.edid().cloned(),
@@ -90,7 +90,11 @@ fn output_match_for_output(output: &Output) -> OutputMatch {
 
 // If `disambguate` is true, check that edid *and* connector name match.
 // Otherwise, match only edid (if it exists)
-fn output_matches(output_match: &OutputMatch, output: &Output, disambiguate: bool) -> bool {
+pub(super) fn output_matches(
+    output_match: &OutputMatch,
+    output: &Output,
+    disambiguate: bool,
+) -> bool {
     if output_match.edid.as_ref() != output.edid() {
         false
     } else if disambiguate || output_match.edid.is_none() {
@@ -116,6 +120,7 @@ pub struct Workspace {
     pub focus_stack: FocusStacks,
     pub image_copy: ImageCopySessions,
     output_stack: VecDeque<OutputMatch>,
+    pub(super) return_slots: Vec<super::restore::ReturnSlot>,
     pub(super) backdrop_id: Id,
     closing: VecDeque<super::transition::Snapshot>,
     restoring: Option<(CosmicMapped, super::transition::Snapshot)>,
@@ -407,6 +412,7 @@ impl Workspace {
             handle,
             focus_stack: FocusStacks::default(),
             image_copy: ImageCopySessions::default(),
+            return_slots: Vec::new(),
             output_stack: {
                 let mut queue = VecDeque::new();
                 queue.push_back(output_match);
@@ -443,6 +449,7 @@ impl Workspace {
             handle,
             focus_stack: FocusStacks::default(),
             image_copy: ImageCopySessions::default(),
+            return_slots: Vec::new(),
             output_stack: {
                 let mut queue = VecDeque::new();
                 queue.push_back(pinned.output.clone());
@@ -633,6 +640,7 @@ impl Workspace {
         }
         if explicit {
             self.output_stack.clear();
+            self.return_slots.clear();
         }
         if let Some(pos) = self
             .output_stack

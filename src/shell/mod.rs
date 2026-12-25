@@ -101,6 +101,7 @@ pub mod element;
 pub mod focus;
 pub mod grabs;
 pub mod layout;
+mod restore;
 mod seats;
 pub(crate) mod transition;
 mod workspace;
@@ -1002,7 +1003,22 @@ impl Workspaces {
             workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
             workspace_state.move_workspace_to_group(set.group, workspace.handle);
         }
-        set.workspaces.extend(moved_workspaces);
+        let seats: Vec<_> = seats.collect();
+        let global = self.mode == WorkspaceMode::Global;
+        let restored = set.restore_slots(moved_workspaces, &seats, global, workspace_state);
+        if global {
+            let index = restored
+                .active
+                .or_else(|| self.sets.values().next().map(|s| s.active))
+                .unwrap_or(set.active);
+            for other in self.sets.values_mut() {
+                other.restore_neighbors(&restored.rows, workspace_state);
+                other.select_restored(index, workspace_state);
+            }
+            set.select_restored(index, workspace_state);
+        } else if let Some(index) = restored.active {
+            set.select_restored(index, workspace_state);
+        }
         if set.workspaces.is_empty() {
             set.add_empty_workspace(workspace_state);
         }
@@ -1017,6 +1033,15 @@ impl Workspaces {
         self.sets.insert(output.clone(), set);
 
         for seat in seats {
+            if restored.focused.contains(&seat.id()) {
+                if seat
+                    .get_keyboard()
+                    .is_none_or(|k| k.current_focus().is_none())
+                {
+                    seat.set_active_output(output);
+                }
+                seat.set_focused_output(Some(output));
+            }
             if !self.sets.contains_key(&seat.active_output()) {
                 seat.set_active_output(output);
             }
@@ -1040,7 +1065,7 @@ impl Workspaces {
             return;
         }
 
-        if let Some(set) = self.sets.shift_remove(output) {
+        if let Some(mut set) = self.sets.shift_remove(output) {
             {
                 let map = layer_map_for_output(output);
                 for surface in map.layers() {
@@ -1057,6 +1082,18 @@ impl Workspaces {
                 .or_else(|| self.sets.get_index(0).map(|(o, _)| o))
                 .cloned();
             if let Some(new_output) = new_output {
+                let seats: Vec<_> = seats.collect();
+                let rows = std::sync::Arc::new(
+                    self.sets
+                        .values()
+                        .filter(|_| self.mode == WorkspaceMode::Global)
+                        .flat_map(|other| other.workspaces.iter().enumerate())
+                        .map(|(i, w)| (w.backdrop_id.clone(), i))
+                        .collect(),
+                );
+                for (i, workspace) in set.workspaces.iter_mut().enumerate() {
+                    workspace.remember_slot(i, set.active, &seats, &rows);
+                }
                 for seat in seats {
                     if &seat.active_output() == output {
                         seat.set_active_output(&new_output);
