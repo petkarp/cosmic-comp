@@ -117,7 +117,8 @@ pub struct Workspace {
     pub image_copy: ImageCopySessions,
     output_stack: VecDeque<OutputMatch>,
     pub(super) backdrop_id: Id,
-    closing: VecDeque<super::transition::Closing>,
+    closing: VecDeque<super::transition::Snapshot>,
+    restoring: Option<(CosmicMapped, super::transition::Snapshot)>,
     pub dirty: AtomicBool,
 }
 
@@ -413,6 +414,7 @@ impl Workspace {
             },
             backdrop_id: Id::new(),
             closing: VecDeque::new(),
+            restoring: None,
             dirty: AtomicBool::new(false),
         }
     }
@@ -451,6 +453,7 @@ impl Workspace {
             },
             backdrop_id: Id::new(),
             closing: VecDeque::new(),
+            restoring: None,
             dirty: AtomicBool::new(false),
         }
     }
@@ -548,7 +551,8 @@ impl Workspace {
     }
 
     pub(crate) fn animation_requested(&self, query: crate::shell::AnimationQuery) -> bool {
-        !self.closing.is_empty()
+        self.restoring.is_some()
+            || !self.closing.is_empty()
             || self.tiling_layer.animations_going()
             || self.floating_layer.animation_requested(query)
             || self.fullscreen_surfaces.iter().any(|f| f.is_animating())
@@ -556,6 +560,12 @@ impl Workspace {
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
+        if self.restoring.as_ref().is_some_and(|(m, animation)| {
+            !animation.running() || !m.alive() || m.is_maximized(true) || m.is_minimized()
+        }) {
+            self.restoring = None;
+            self.dirty.store(true, Ordering::SeqCst);
+        }
         while self.closing.front().is_some_and(|c| !c.running()) {
             self.closing.pop_front();
             self.dirty.store(true, Ordering::SeqCst);
@@ -657,6 +667,14 @@ impl Workspace {
     }
 
     pub fn unmap_element(&mut self, mapped: &CosmicMapped) -> Option<WorkspaceRestoreData> {
+        self.unmap_element_internal(mapped, false)
+    }
+
+    fn unmap_element_internal(
+        &mut self,
+        mapped: &CosmicMapped,
+        closing: bool,
+    ) -> Option<WorkspaceRestoreData> {
         let was_maximized = if mapped.maximized_state.lock().unwrap().is_some() {
             // If surface is maximized then unmaximize it, so it is assigned to only one layer
             self.unmaximize_request(mapped)
@@ -680,7 +698,11 @@ impl Workspace {
             });
         }
 
-        if let Ok(state) = self.tiling_layer.unmap(mapped, None) {
+        if let Ok(state) = self.tiling_layer.unmap_internal_window(
+            mapped,
+            None,
+            closing && was_maximized.is_none() && mapped.is_window(),
+        ) {
             return Some(WorkspaceRestoreData::Tiling(TilingRestoreData {
                 state,
                 was_maximized: was_maximized.is_some(),
@@ -714,13 +736,11 @@ impl Workspace {
             .mapped()
             .find(|m| m.is_window() && &m.active_window() == surface)
             .map(|m| m.preview.clone());
-        let result = self.unmap_surface(surface)?;
+        let result = self.unmap_surface_internal(surface, true)?;
         let tiled = matches!(result.1, WorkspaceRestoreData::Tiling(_));
-        if tiled {
-            self.tiling_layer.ease_close_reflow();
-        }
         if let Some(preview) = preview
-            && let Some(animation) = std::mem::take(&mut *preview.lock().unwrap()).close(tiled)
+            && let Some(animation) =
+                std::mem::take(&mut *preview.lock().unwrap()).snapshot_animation(tiled)
         {
             if self.closing.len() >= 8 {
                 self.closing.pop_front();
@@ -731,6 +751,17 @@ impl Workspace {
     }
 
     pub fn unmap_surface<S>(&mut self, surface: &S) -> Option<(CosmicSurface, WorkspaceRestoreData)>
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        self.unmap_surface_internal(surface, false)
+    }
+
+    fn unmap_surface_internal<S>(
+        &mut self,
+        surface: &S,
+        closing: bool,
+    ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
     where
         CosmicSurface: PartialEq<S>,
     {
@@ -787,7 +818,7 @@ impl Workspace {
         // so we can treat mapped as containing only our surface.
 
         let mapped = mapped.clone();
-        let layer = self.unmap_element(&mapped)?;
+        let layer = self.unmap_element_internal(&mapped, closing)?;
         Some((mapped.active_window(), layer))
     }
 
@@ -1050,7 +1081,14 @@ impl Workspace {
                     ManagedLayer::Tiling if self.tiling_enabled => {
                         // should still be mapped in tiling
                         let geo = self.tiling_layer.element_geometry(elem);
-                        self.floating_layer.unmap(elem, geo);
+                        if elem.is_maximized(false) && geo.is_some() && !elem.is_stack() {
+                            self.restoring = std::mem::take(&mut *elem.preview.lock().unwrap())
+                                .snapshot_animation(true)
+                                .map(|preview| (elem.clone(), preview));
+                        }
+                        // This is a layer handoff. Passing a target here would
+                        // start a minimize animation over the restored tile.
+                        self.floating_layer.unmap(elem, None);
                         elem.output_enter(&self.output, elem.bbox());
                         elem.set_maximized(false);
                         elem.set_geometry(state.original_geometry.to_global(&self.output));
@@ -1697,7 +1735,10 @@ impl Workspace {
 
                 let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                     (Some(started), _) => {
-                        let duration = frame_time.saturating_duration_since(started).as_secs_f64()
+                        let duration = frame_time
+                            .saturating_duration_since(started)
+                            .min(FULLSCREEN_ANIMATION_DURATION)
+                            .as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1711,7 +1752,10 @@ impl Workspace {
                         )
                     }
                     (_, Some(ended)) => {
-                        let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
+                        let duration = frame_time
+                            .saturating_duration_since(ended)
+                            .min(FULLSCREEN_ANIMATION_DURATION)
+                            .as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1840,6 +1884,21 @@ impl Workspace {
                 OverviewMode::None => None,
             };
 
+            // The live tile always renders underneath, including during a slow configure.
+            if let Some((mapped, animation)) = &self.restoring
+                && matches!(overview.0, OverviewMode::None)
+                && !mapped.is_maximized(true)
+                && !mapped.is_minimized()
+                && let Some((_, tile)) = self.tiling_layer.mapped().find(|(m, _)| *m == mapped)
+            {
+                animation.draw_restore(
+                    frame_time,
+                    renderer.glow_renderer_mut(),
+                    output_scale,
+                    tile.as_logical().to_physical_precise_round(output_scale),
+                    |texture| push(WorkspaceRenderElement::Backdrop(texture)),
+                );
+            }
             //tiling surfaces
             self.tiling_layer.render(
                 renderer,
@@ -1923,7 +1982,10 @@ impl Workspace {
 
             let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                 (Some(started), _) => {
-                    let duration = frame_time.saturating_duration_since(started).as_secs_f64()
+                    let duration = frame_time
+                        .saturating_duration_since(started)
+                        .min(FULLSCREEN_ANIMATION_DURATION)
+                        .as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
@@ -1937,7 +1999,10 @@ impl Workspace {
                     )
                 }
                 (_, Some(ended)) => {
-                    let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
+                    let duration = frame_time
+                        .saturating_duration_since(ended)
+                        .min(FULLSCREEN_ANIMATION_DURATION)
+                        .as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(

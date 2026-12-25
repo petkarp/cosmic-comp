@@ -1177,11 +1177,23 @@ impl SurfaceThreadState {
             vrr = has_active_fullscreen;
         }
 
+        // Bridge the monotonic KMS target to the animation clock by duration.
+        // Leave cursor and protocol timestamps on the actual clock.
+        let sample = std::time::Instant::now();
+        let now = self.clock.now();
+        let frame_time = sample
+            + animation_lead(
+                now.into(),
+                estimated_presentation,
+                self.timings.refresh_interval(),
+                vrr,
+            );
         let mut elements = output_elements(
             Some(&render_node),
             &mut renderer,
             &self.shell,
-            self.clock.now(),
+            frame_time,
+            now,
             self.mirroring.as_ref().unwrap_or(&self.output),
             CursorMode::All,
             #[cfg(not(feature = "debug"))]
@@ -2170,5 +2182,30 @@ mod redraw_tests {
         drop(rx);
         enqueue_redraw(&tx, &before);
         assert!(!before.load(Ordering::Acquire));
+    }
+}
+
+// A stale target, VRR or missing timing data gives no reliable look-ahead.
+// Limit early callbacks to one refresh so an animation cannot jump ahead.
+fn animation_lead(now: Duration, target: Duration, interval: Duration, vrr: bool) -> Duration {
+    if vrr {
+        Duration::ZERO
+    } else {
+        target.saturating_sub(now).min(interval)
+    }
+}
+
+#[test]
+fn animation_sampling_stays_within_one_refresh() {
+    let ms = Duration::from_millis;
+    for period in [ms(10), Duration::from_nanos(16_666_667)] {
+        let target = ms(100) + period;
+        for start in [ms(100), ms(103), ms(107)] {
+            assert_eq!(start + animation_lead(start, target, period, false), target);
+        }
+        assert_eq!(animation_lead(ms(100), ms(200), period, false), period);
+        assert_eq!(animation_lead(ms(100), target, period, true), ms(0));
+        assert_eq!(animation_lead(ms(100), ms(98), period, false), ms(0));
+        assert_eq!(animation_lead(ms(100), ms(0), period, false), ms(0));
     }
 }

@@ -80,6 +80,7 @@ mod spring;
 pub use self::blocker::*;
 pub use self::grabs::*;
 
+const REPLACEMENT_GRACE: Duration = Duration::from_millis(150);
 const CLOSE_REFLOW: Duration = Duration::from_millis(260);
 
 fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
@@ -143,6 +144,9 @@ impl TargetZone {
 
 #[derive(Debug, Clone, Default)]
 struct TreeQueue {
+    // No dead client or interactive placeholder in the live tree. Only the
+    // removed split is retained, and any subsequent layout edit invalidates it.
+    vacancy: Option<(Instant, RestoreTilingState)>,
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
     animation_start: Option<Instant>,
     origins: HashMap<NodeId, spring::Motion>,
@@ -155,6 +159,7 @@ impl TreeQueue {
         duration: impl Into<Option<Duration>>,
         blocker: Option<TilingBlocker>,
     ) {
+        self.vacancy = None;
         self.trees
             .push_back((tree, duration.into().unwrap_or(Duration::ZERO), blocker))
     }
@@ -389,6 +394,7 @@ impl TilingLayout {
         TilingLayout {
             focus_fade: Default::default(),
             queue: TreeQueue {
+                vacancy: None,
                 trees: {
                     let mut queue = VecDeque::new();
                     queue.push_back((Tree::new(), Duration::ZERO, None));
@@ -425,6 +431,28 @@ impl TilingLayout {
         let blocker = TilingLayout::update_positions(output, &mut tree, gaps);
         self.queue.push_tree(tree, None, blocker);
         self.output = output.clone();
+    }
+
+    pub(crate) fn map_new<'a>(
+        &mut self,
+        window: CosmicMapped,
+        focus: impl Iterator<Item = &'a FocusTarget> + 'a,
+    ) {
+        if let Some((deadline, slot)) = self.queue.vacancy.take()
+            && Instant::now() < deadline
+        {
+            self.remap(window, None, Some(slot), Some(focus));
+        } else {
+            self.map(window, Some(focus), None);
+        }
+    }
+
+    fn finish_vacancy(&mut self) {
+        if self.queue.vacancy.take().is_some() {
+            let mut tree = self.tree().copy_clone();
+            let blocker = Self::update_positions(&self.output, &mut tree, self.gaps());
+            self.queue.push_tree(tree, ANIMATION_DURATION, blocker);
+        }
     }
 
     pub fn map<'a>(
@@ -534,7 +562,15 @@ impl TilingLayout {
                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
 
                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
-                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
+                self.queue.push_tree(
+                    tree,
+                    if from.is_some() {
+                        RESTORE_DURATION
+                    } else {
+                        ANIMATION_DURATION
+                    },
+                    blocker,
+                );
                 return;
             }
 
@@ -571,7 +607,15 @@ impl TilingLayout {
                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
 
                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
-                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
+                self.queue.push_tree(
+                    tree,
+                    if from.is_some() {
+                        RESTORE_DURATION
+                    } else {
+                        ANIMATION_DURATION
+                    },
+                    blocker,
+                );
                 return;
             }
         }
@@ -1337,21 +1381,19 @@ impl TilingLayout {
         &self.queue.trees.back().unwrap().0
     }
 
-    // Called immediately after unmapping a closing tile. Leave moves,
-    // minimization and interactive resize on their original timelines.
-    pub(crate) fn ease_close_reflow(&mut self) {
-        if self.queue.trees.len() > 1 {
-            let (_, duration, _) = self.queue.trees.back_mut().unwrap();
-            if *duration == ANIMATION_DURATION {
-                *duration = CLOSE_REFLOW;
-            }
-        }
-    }
-
     pub fn unmap(
         &mut self,
         window: &CosmicMapped,
         to: Option<Rectangle<i32, Local>>,
+    ) -> Result<Option<RestoreTilingState>, NodeIdError> {
+        self.unmap_internal_window(window, to, false)
+    }
+
+    pub(crate) fn unmap_internal_window(
+        &mut self,
+        window: &CosmicMapped,
+        to: Option<Rectangle<i32, Local>>,
+        closing: bool,
     ) -> Result<Option<RestoreTilingState>, NodeIdError> {
         let node_id = window
             .tiling_node_id
@@ -1396,7 +1438,10 @@ impl TilingLayout {
             })
         };
 
-        if self.unmap_window_internal(window, to.is_some()) {
+        let reservation = state
+            .as_ref()
+            .filter(|_| closing && self.last_overview_hover.is_none());
+        if self.unmap_window_internal(window, to.is_some(), reservation) {
             if let Some(to) = to {
                 let tree = &mut self
                     .queue
@@ -1428,6 +1473,7 @@ impl TilingLayout {
         window: &CosmicMapped,
         type_: PlaceholderType,
     ) -> Option<NodeId> {
+        self.finish_vacancy();
         let node_id = window.tiling_node_id.lock().unwrap().take()?;
 
         // Initialize last_overview_hover to the placeholder position so that
@@ -1457,7 +1503,12 @@ impl TilingLayout {
         Some(node_id)
     }
 
-    fn unmap_window_internal(&mut self, mapped: &CosmicMapped, minimizing: bool) -> bool {
+    fn unmap_window_internal(
+        &mut self,
+        mapped: &CosmicMapped,
+        minimizing: bool,
+        reservation: Option<&RestoreTilingState>,
+    ) -> bool {
         let tiling_node_id = mapped.tiling_node_id.lock().unwrap().as_ref().cloned();
         let gaps = self.gaps();
 
@@ -1474,6 +1525,14 @@ impl TilingLayout {
             let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
 
             TilingLayout::unmap_internal(&mut tree, &node_id);
+
+            if let Some(slot) = reservation {
+                // Keep surviving client buffers at their existing sizes. Calling
+                // update_positions here would already request a full-width buffer.
+                self.queue.push_tree(tree, None, None);
+                self.queue.vacancy = Some((Instant::now() + REPLACEMENT_GRACE, slot.clone()));
+                return true;
+            }
 
             let duration = if minimizing {
                 MINIMIZE_ANIMATION_DURATION
@@ -1550,6 +1609,7 @@ impl TilingLayout {
     }
 
     pub fn move_current_node(&mut self, direction: Direction, seat: &Seat<State>) -> MoveResult {
+        self.finish_vacancy();
         let gaps = self.gaps();
 
         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
@@ -2382,7 +2442,7 @@ impl TilingLayout {
             .filter(|w| !w.alive())
             .collect::<Vec<_>>();
         for dead_window in dead_windows.iter() {
-            self.unmap_window_internal(dead_window, false);
+            self.unmap_window_internal(dead_window, false, None);
         }
 
         for (mapped, _) in self.mapped() {
@@ -2403,12 +2463,21 @@ impl TilingLayout {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.queue.animation_start.is_some()
+        self.queue.vacancy.is_some()
+            || self.queue.animation_start.is_some()
             || self.focus_fade.lock().unwrap().running(Instant::now())
     }
 
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
         let mut clients = HashMap::new();
+        if self
+            .queue
+            .vacancy
+            .as_ref()
+            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+        {
+            self.finish_vacancy();
+        }
         let mut ready_trees = 0;
         for (_, _, blocker) in self.queue.trees.iter().skip(1) {
             if let Some(blocker) = blocker.as_ref() {
@@ -2584,6 +2653,7 @@ impl TilingLayout {
         edges: ResizeEdge,
         amount: i32,
     ) -> bool {
+        self.finish_vacancy();
         let gaps = self.gaps();
 
         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
@@ -3276,7 +3346,7 @@ impl TilingLayout {
                 if !mapped.bbox().contains((location - geo.loc).as_logical()) {
                     continue;
                 }
-                if mapped.is_maximized(false) {
+                if mapped.is_maximized(true) {
                     continue;
                 }
                 if let Some((target, surface_offset)) = mapped.focus_under(
@@ -3315,7 +3385,7 @@ impl TilingLayout {
                 if !mapped.bbox().contains((location - geo.loc).as_logical()) {
                     continue;
                 }
-                if mapped.is_maximized(false) {
+                if mapped.is_maximized(true) {
                     continue;
                 }
                 if let Some((target, surface_offset)) = mapped.focus_under(
@@ -5138,7 +5208,7 @@ fn render_old_tree(
                     _ => unreachable!(),
                 },
             )
-            .filter(|(mapped, _, _, _)| !mapped.is_maximized(false))
+            .filter(|(mapped, _, _, _)| !mapped.is_maximized(true))
             .filter(|(mapped, _, _, _)| {
                 if let Some(root) = target_tree.root_node_id() {
                     is_swap_mode
@@ -5770,44 +5840,8 @@ fn render_new_tree_windows<R>(
                 };
 
                 // Reflow uses CutOff at unit scale. Only the clip and origin move.
-                let map_elem = |element| match element {
-                    CosmicMappedRenderElement::Stack(elem) => constrain_render_elements(
-                        std::iter::once(elem),
-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
-                            - elem_geometry.loc,
-                        geo.as_logical().to_physical_precise_round(output_scale),
-                        elem_geometry,
-                        behavior,
-                        align,
-                        output_scale,
-                    )
-                    .next()
-                    .map(CosmicMappedRenderElement::TiledStack),
-                    CosmicMappedRenderElement::Window(elem) => constrain_render_elements(
-                        std::iter::once(elem),
-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
-                            - elem_geometry.loc,
-                        geo.as_logical().to_physical_precise_round(output_scale),
-                        elem_geometry,
-                        behavior,
-                        align,
-                        output_scale,
-                    )
-                    .next()
-                    .map(CosmicMappedRenderElement::TiledWindow),
-                    CosmicMappedRenderElement::Overlay(elem) => constrain_render_elements(
-                        std::iter::once(elem),
-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
-                            - elem_geometry.loc,
-                        geo.as_logical().to_physical_precise_round(output_scale),
-                        elem_geometry,
-                        behavior,
-                        align,
-                        output_scale,
-                    )
-                    .next()
-                    .map(CosmicMappedRenderElement::TiledOverlay),
-                    x => Some(x),
+                let map_elem = |element| {
+                    constrain_window(element, geo, elem_geometry, behavior, align, output_scale)
                 };
 
                 let mut upper_elements = SmallVec::<[CosmicMappedRenderElement<R>; 4]>::new_const();
@@ -6090,8 +6124,10 @@ fn render_new_tree(
                 }
             };
 
+            // Follow the requested layer immediately. Until the client
+            // commits its restore configure, clip its last buffer to the tile.
             if let Data::Mapped { mapped, .. } = data
-                && mapped.is_maximized(false)
+                && mapped.is_maximized(true)
             {
                 return;
             }
@@ -6124,5 +6160,56 @@ fn scale_to_center<C>(
             )
                 .into(),
         )
+    }
+}
+
+pub(super) fn constrain_window<R: AsGlowRenderer>(
+    element: CosmicMappedRenderElement<R>,
+    geo: Rectangle<i32, Local>,
+    elem_geometry: Rectangle<i32, smithay::utils::Physical>,
+    behavior: ConstrainScaleBehavior,
+    align: ConstrainAlign,
+    output_scale: f64,
+) -> Option<CosmicMappedRenderElement<R>>
+where
+    R::TextureId: Send + Clone + 'static,
+    CosmicWindowRenderElement<R>: RenderElement<R>,
+    CosmicStackRenderElement<R>: RenderElement<R>,
+{
+    match element {
+        CosmicMappedRenderElement::Stack(elem) => constrain_render_elements(
+            std::iter::once(elem),
+            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
+            geo.as_logical().to_physical_precise_round(output_scale),
+            elem_geometry,
+            behavior,
+            align,
+            output_scale,
+        )
+        .next()
+        .map(CosmicMappedRenderElement::TiledStack),
+        CosmicMappedRenderElement::Window(elem) => constrain_render_elements(
+            std::iter::once(elem),
+            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
+            geo.as_logical().to_physical_precise_round(output_scale),
+            elem_geometry,
+            behavior,
+            align,
+            output_scale,
+        )
+        .next()
+        .map(CosmicMappedRenderElement::TiledWindow),
+        CosmicMappedRenderElement::Overlay(elem) => constrain_render_elements(
+            std::iter::once(elem),
+            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
+            geo.as_logical().to_physical_precise_round(output_scale),
+            elem_geometry,
+            behavior,
+            align,
+            output_scale,
+        )
+        .next()
+        .map(CosmicMappedRenderElement::TiledOverlay),
+        x => Some(x),
     }
 }

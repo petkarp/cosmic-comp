@@ -133,7 +133,7 @@ impl Preview {
         })
     }
 
-    pub(super) fn close(mut self, tiled: bool) -> Option<Closing> {
+    pub(super) fn snapshot_animation(mut self, tiled: bool) -> Option<Snapshot> {
         let bounds = self
             .parts
             .iter()
@@ -142,7 +142,7 @@ impl Preview {
         for p in &mut self.parts {
             p.id = Id::new();
         }
-        Some(Closing {
+        Some(Snapshot {
             start: Instant::now(),
             bounds,
             tiled,
@@ -152,18 +152,100 @@ impl Preview {
 }
 
 #[derive(Debug)]
-pub(super) struct Closing {
+pub(super) struct Snapshot {
     start: Instant,
     bounds: Rectangle<i32, Physical>,
     tiled: bool,
     preview: Mutex<(Preview, bool)>,
 }
-impl Closing {
+impl Snapshot {
     pub(super) fn running(&self) -> bool {
         self.start.elapsed() < self.duration()
     }
     fn duration(&self) -> Duration {
         if self.tiled { TILE_CLOSE } else { CLOSE }
+    }
+    fn prepare(
+        &self,
+        renderer: &mut GlowRenderer,
+        scale: f64,
+        preview: &mut Preview,
+        pending: &mut bool,
+    ) -> bool {
+        let context = renderer.context_id();
+        if preview.scale != scale || preview.parts.iter().any(|p| p.context != context) {
+            return false;
+        }
+        if *pending {
+            *pending = false;
+            // Allocate once on the owning render thread. Oversized or failed
+            // allocations fall back to the original imported textures.
+            let size = self.bounds.size;
+            if size.w > 0 && size.h > 0 && i64::from(size.w) * i64::from(size.h) <= 4096 * 2160 {
+                match preview.snapshot(renderer, self.bounds) {
+                    Ok(part) => {
+                        preview.parts.clear();
+                        preview.parts.push(part);
+                    }
+                    Err(err) => tracing::debug!(?err, "Using imported textures for transition"),
+                }
+            }
+        }
+        true
+    }
+
+    // Reveal the live tile underneath without rescaling glyphs. The old
+    // maximized image moves with the top-left corner and is cropped to fit.
+    pub(super) fn draw_restore(
+        &self,
+        frame_time: Instant,
+        renderer: &mut GlowRenderer,
+        scale: f64,
+        tile: Rectangle<i32, Physical>,
+        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
+    ) {
+        let t = frame_time
+            .saturating_duration_since(self.start)
+            .as_secs_f64()
+            / self.duration().as_secs_f64();
+        if t >= 1. || tile.is_empty() {
+            return;
+        }
+        let mut state = self.preview.lock().unwrap();
+        let (preview, pending) = &mut *state;
+        if !self.prepare(renderer, scale, preview, pending) {
+            return;
+        }
+        let [part] = preview.parts.as_slice() else {
+            return;
+        };
+        if part._buffer.is_some() {
+            return;
+        }
+        let rect = restore_bounds(self.bounds, tile, t);
+        let size = rect
+            .size
+            .to_f64()
+            .to_logical(Scale::from(scale))
+            .to_i32_round();
+        if size.is_empty() {
+            return;
+        }
+        push(TextureRenderElement::from_static_texture(
+            part.id.clone(),
+            renderer.context_id(),
+            rect.loc.to_f64(),
+            part.texture.clone(),
+            1,
+            Transform::Normal,
+            Some(((1. - t) * 3.).min(1.) as f32),
+            Some(Rectangle::from_size(
+                (rect.size.w as f64, rect.size.h as f64).into(),
+            )),
+            Some(size),
+            None,
+            Kind::Unspecified,
+        ));
     }
     pub(super) fn draw(
         &self,
@@ -182,23 +264,8 @@ impl Closing {
         let context = renderer.context_id();
         let mut state = self.preview.lock().unwrap();
         let (preview, pending) = &mut *state;
-        if preview.scale != scale || preview.parts.iter().any(|p| p.context != context) {
+        if !self.prepare(renderer, scale, preview, pending) {
             return;
-        }
-        if *pending {
-            *pending = false;
-            // Allocate once on the owning render thread. Oversized or failed
-            // allocations fall back to the original imported textures.
-            let size = self.bounds.size;
-            if size.w > 0 && size.h > 0 && i64::from(size.w) * i64::from(size.h) <= 4096 * 2160 {
-                match preview.snapshot(renderer, self.bounds) {
-                    Ok(part) => {
-                        preview.parts.clear();
-                        preview.parts.push(part);
-                    }
-                    Err(err) => tracing::debug!(?err, "Using imported textures for tile close"),
-                }
-            }
         }
         let (factor, opacity) = close_motion(t, self.tiled);
         let center = self.bounds.loc.to_f64() + self.bounds.size.to_f64().to_point().downscale(2.);
@@ -265,4 +332,35 @@ fn tile_shrinks_before_fading() {
     assert_eq!(close_motion(0.1, true).1, 1.);
     assert!(close_motion(0.5, true).1 > 0.5);
     assert_eq!(close_motion(0.5, false), (0.97, 0.5));
+}
+
+fn restore_bounds(
+    from: Rectangle<i32, Physical>,
+    to: Rectangle<i32, Physical>,
+    t: f64,
+) -> Rectangle<i32, Physical> {
+    let p = t * t * (3. - 2. * t);
+    let mix = |a: i32, b: i32| (a as f64 + (b as f64 - a as f64) * p).round() as i32;
+    Rectangle::new(
+        (mix(from.loc.x, to.loc.x), mix(from.loc.y, to.loc.y)).into(),
+        (
+            mix(from.size.w, to.size.w.min(from.size.w)),
+            mix(from.size.h, to.size.h.min(from.size.h)),
+        )
+            .into(),
+    )
+}
+
+#[test]
+fn restore_crops_monotonically_to_right_tile() {
+    let full = Rectangle::new((0, 0).into(), (3840, 2160).into());
+    let tile = Rectangle::new((1924, 8).into(), (1908, 2080).into());
+    let mut prev = full;
+    assert_eq!(restore_bounds(full, tile, 0.), full);
+    for step in 1..=100 {
+        let r = restore_bounds(full, tile, step as f64 / 100.);
+        assert!(r.loc.x >= prev.loc.x && r.size.w <= prev.size.w && r.size.h <= prev.size.h);
+        prev = r;
+    }
+    assert_eq!(prev, tile);
 }

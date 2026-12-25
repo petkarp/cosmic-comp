@@ -3247,9 +3247,15 @@ impl Shell {
                 workspace.unmaximize_request(&mapped);
             }
             let focus_stack = workspace.focus_stack.get(&seat);
-            workspace
-                .tiling_layer
-                .map(mapped.clone(), Some(focus_stack.iter()), None);
+            if should_be_maximized || should_be_minimized || should_be_sticky {
+                workspace
+                    .tiling_layer
+                    .map(mapped.clone(), Some(focus_stack.iter()), None);
+            } else {
+                workspace
+                    .tiling_layer
+                    .map_new(mapped.clone(), focus_stack.iter());
+            }
         }
 
         if should_be_sticky {

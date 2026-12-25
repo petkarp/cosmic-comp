@@ -630,6 +630,7 @@ pub fn output_elements<R>(
     _gpu: Option<&DrmNode>,
     renderer: &mut R,
     shell: &Arc<parking_lot::RwLock<Shell>>,
+    frame_time: Instant,
     now: Time<Monotonic>,
     output: &Output,
     cursor_mode: CursorMode,
@@ -703,6 +704,7 @@ where
         renderer,
         shell,
         zoom_state.as_ref(),
+        frame_time,
         now,
         output,
         previous_workspace,
@@ -727,6 +729,7 @@ pub fn workspace_elements<R>(
     renderer: &mut R,
     shell: &Arc<parking_lot::RwLock<Shell>>,
     zoom_level: Option<&ZoomState>,
+    frame_time: Instant,
     now: Time<Monotonic>,
     output: &Output,
     previous: Option<(WorkspaceHandle, usize, WorkspaceDelta)>,
@@ -741,8 +744,6 @@ where
     CosmicMappedRenderElement<R>: RenderElement<R>,
     WorkspaceRenderElement<R>: RenderElement<R>,
 {
-    // Use one clock sample for all workspace passes on this output.
-    let frame_time = Instant::now();
     let mut elements = Vec::<CosmicElement<R>>::new();
 
     let shell_ref = shell.read();
@@ -1567,6 +1568,7 @@ where
         renderer,
         shell,
         zoom_level,
+        Instant::now(),
         now,
         output,
         previous,

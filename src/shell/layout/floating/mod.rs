@@ -18,7 +18,10 @@ use smithay::{
         drm::DrmNode,
         renderer::element::{
             RenderElement,
-            utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
+            utils::{
+                ConstrainAlign, ConstrainScaleBehavior, Relocate, RelocateRenderElement,
+                RescaleRenderElement,
+            },
         },
     },
     desktop::{PopupKind, Space, WindowSurfaceType, layer_map_for_output, space::SpaceElement},
@@ -1643,6 +1646,62 @@ impl FloatingLayout {
                     push(CosmicMappedRenderElement::Genie(lamp));
                     continue;
                 }
+            }
+            // Expand by revealing the full-resolution client image. A delayed
+            // configure keeps the original tile visible until the new buffer arrives.
+            if let Some(
+                anim @ Animation::Tiled {
+                    previous_geometry, ..
+                },
+            ) = self.animations.get(elem)
+                && elem.is_maximized(true)
+            {
+                let client = elem.geometry().to_physical_precise_round(output_scale);
+                let mut geo = anim.geometry(
+                    frame_time,
+                    output_geometry,
+                    output_geometry.as_local(),
+                    None,
+                    self.gaps(),
+                );
+                if elem.geometry().size == previous_geometry.size.as_logical()
+                    && !elem.is_maximized(false)
+                {
+                    geo = *previous_geometry;
+                }
+                let map = |element| {
+                    super::tiling::constrain_window(
+                        element,
+                        geo,
+                        client,
+                        ConstrainScaleBehavior::CutOff,
+                        ConstrainAlign::TOP_LEFT,
+                        output_scale,
+                    )
+                };
+                elem.push_render_elements(
+                    renderer,
+                    geo.loc.as_logical().to_physical_precise_round(output_scale) - client.loc,
+                    Some(geo.size.as_logical()),
+                    output_scale.into(),
+                    alpha,
+                    None,
+                    scanout_node,
+                    &mut |e| {
+                        if let Some(e) = map(e) {
+                            push(e)
+                        }
+                    },
+                    &mut |e| {
+                        if let Some(e) = map(e) {
+                            lower_elements.push(e)
+                        }
+                    },
+                );
+                for e in lower_elements.drain(..) {
+                    push(e);
+                }
+                continue;
             }
             let (mut geometry, alpha) = self
                 .animations

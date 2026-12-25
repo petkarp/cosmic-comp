@@ -927,6 +927,7 @@ impl LockedDevice<'_> {
                             Some(&self.inner.render_node),
                             renderer,
                             shell,
+                            std::time::Instant::now(),
                             now,
                             output,
                             CursorMode::All,
