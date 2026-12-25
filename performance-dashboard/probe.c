@@ -20,7 +20,7 @@ static struct zwlr_layer_shell_v1 *shell;
 static struct wp_presentation *presentation;
 static int count, running;
 static const char *latency_output;
-static int monotonic_clock;
+static int monotonic_clock, intervals;
 static uint64_t committed, period;
 struct output {
     uint32_t id;
@@ -52,6 +52,11 @@ static void presented(void *data, struct wp_presentation_feedback *fb,
     if (!o->previous) o->first = now;
     else {
         uint64_t gap = now - o->previous;
+        if (intervals) {
+            printf("%s %" PRIu64 " %u %u\n", o->name, gap, refresh, flags);
+            o->previous = now;
+            return;
+        }
         o->frames++;
         if (gap > o->worst) o->worst = gap;
         if (refresh && gap > refresh * 3ULL / 2) o->late++;
@@ -143,6 +148,7 @@ static void removed(void *d, struct wl_registry *r, uint32_t id) {
 static const struct wl_registry_listener registry_events = {bind_global, removed};
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--latency")) latency_output = argv[2];
+    else if (argc == 2 && !strcmp(argv[1], "--intervals")) intervals = 1;
     else if (argc != 1) return 2;
     setlinebuf(stdout);
     struct wl_display *display = wl_display_connect(NULL);

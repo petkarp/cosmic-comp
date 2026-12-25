@@ -137,6 +137,7 @@ pub struct SurfaceThreadState {
     active: Arc<AtomicBool>,
     vrr_mode: AdaptiveSync,
     frame_flags: FrameFlags,
+    fullscreen_overlays: bool,
     compositor: Option<GbmDrmOutput>,
 
     state: QueueState,
@@ -586,6 +587,8 @@ fn surface_thread(
         active,
         compositor: None,
         frame_flags: FrameFlags::DEFAULT,
+        fullscreen_overlays: crate::utils::env::bool_var("COSMIC_FULLSCREEN_OVERLAYS")
+            .unwrap_or(false),
         vrr_mode: AdaptiveSync::Disabled,
 
         state: QueueState::Idle,
@@ -1141,7 +1144,6 @@ impl SurfaceThreadState {
         }
 
         let mut additional_frame_flags = FrameFlags::empty();
-        let mut remove_frame_flags = FrameFlags::empty();
 
         let (has_active_fullscreen, fullscreen_drives_refresh_rate, animations_going) = {
             let shell = self.shell.read();
@@ -1170,11 +1172,6 @@ impl SurfaceThreadState {
                 (false, false, animations_going)
             }
         };
-
-        if has_active_fullscreen || animations_going {
-            // skip overlay plane assign if we have a fullscreen surface or dynamic contents to save on tests
-            remove_frame_flags |= FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
-        }
 
         let mut vrr = matches!(self.vrr_mode, AdaptiveSync::Force);
 
@@ -1252,6 +1249,29 @@ impl SurfaceThreadState {
                     != PostprocessOutputConfig::for_output(&self.output)
                     || !self.screen_filter.is_noop()
             });
+
+        let frame_flags = PlanePolicy {
+            fullscreen: has_active_fullscreen,
+            animating: animations_going,
+            experiment: self.fullscreen_overlays,
+            vrr,
+            capturing: !frames.is_empty(),
+            transformed: self.mirroring.is_some() || source_output.is_some(),
+            cross_gpu: render_node != self.target_node,
+            under_load: self.timings.reduce_effects(),
+        }
+        .apply(self.frame_flags.union(additional_frame_flags), || {
+            elements
+                .iter()
+                .filter(|e| e.kind() != Kind::Cursor)
+                .nth(1)
+                .is_some()
+        });
+        if let Some(trace) = &mut self.trace {
+            trace.frame.fullscreen = has_active_fullscreen;
+            trace.frame.overlay_allowed =
+                frame_flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+        }
 
         let mut pre_postprocess_data = PrePostprocessData::default();
 
@@ -1442,14 +1462,7 @@ impl SurfaceThreadState {
                 trace.frame.render_ns = latency::ns(self.clock.now());
                 begin_blur_stats();
             }
-            compositor.render_frame(
-                &mut renderer,
-                &elements,
-                [0.0, 0.0, 0.0, 0.0],
-                self.frame_flags
-                    .union(additional_frame_flags)
-                    .difference(remove_frame_flags),
-            )
+            compositor.render_frame(&mut renderer, &elements, [0.0, 0.0, 0.0, 0.0], frame_flags)
         } else {
             if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
                 warn!("Unable to set adaptive VRR state: {}", err);
@@ -1462,9 +1475,7 @@ impl SurfaceThreadState {
                 &mut renderer,
                 &elements,
                 CLEAR_COLOR, // TODO use a theme neutral color
-                self.frame_flags
-                    .union(additional_frame_flags)
-                    .difference(remove_frame_flags),
+                frame_flags,
             )
         };
         self.timings.draw_done(&self.clock);
@@ -1473,6 +1484,8 @@ impl SurfaceThreadState {
             (trace.frame.blur_count, trace.frame.blur_ns) = end_blur_stats();
             if let Ok(result) = &res {
                 trace.frame.overlays = result.overlay_elements.len();
+                trace.frame.primary_direct =
+                    matches!(&result.primary_element, PrimaryPlaneElement::Element(_));
                 trace.record_damage(match &result.primary_element {
                     PrimaryPlaneElement::Swapchain(elem) => Some(&elem.damage),
                     PrimaryPlaneElement::Element(_) => None,
@@ -2217,5 +2230,112 @@ fn animation_sampling_stays_within_one_refresh() {
         assert_eq!(animation_lead(ms(100), target, period, true), ms(0));
         assert_eq!(animation_lead(ms(100), ms(98), period, false), ms(0));
         assert_eq!(animation_lead(ms(100), ms(0), period, false), ms(0));
+    }
+}
+
+// Restrict the existing device/lease flags. Only try extra KMS assignments
+// for layered fullscreen frames, leaving a lone surface on the primary path.
+#[derive(Default, Clone, Copy)]
+struct PlanePolicy {
+    fullscreen: bool,
+    animating: bool,
+    experiment: bool,
+    vrr: bool,
+    capturing: bool,
+    transformed: bool,
+    cross_gpu: bool,
+    under_load: bool,
+}
+
+impl PlanePolicy {
+    fn apply(self, mut flags: FrameFlags, layered: impl FnOnce() -> bool) -> FrameFlags {
+        let overlay = FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
+        if flags.contains(overlay)
+            && (self.animating
+                || (self.fullscreen
+                    && (!self.experiment
+                        || self.vrr
+                        || self.capturing
+                        || self.transformed
+                        || self.cross_gpu
+                        || self.under_load
+                        || !layered())))
+        {
+            flags.remove(overlay);
+        }
+        flags
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::{FrameFlags, PlanePolicy};
+    const ON: PlanePolicy = PlanePolicy {
+        fullscreen: true,
+        experiment: true,
+        animating: false,
+        vrr: false,
+        capturing: false,
+        transformed: false,
+        cross_gpu: false,
+        under_load: false,
+    };
+
+    #[test]
+    fn only_layered_fullscreen_opts_in() {
+        let flags = FrameFlags::DEFAULT | FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
+        let off = flags.difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+        assert_eq!(ON.apply(flags, || true), flags);
+        assert_eq!(ON.apply(flags, || false), off);
+        assert_eq!(ON.apply(off, || unreachable!()), off);
+        assert_eq!(
+            PlanePolicy::default().apply(flags, || unreachable!()),
+            flags
+        );
+        assert_eq!(
+            PlanePolicy {
+                animating: true,
+                ..Default::default()
+            }
+            .apply(flags, || unreachable!()),
+            off
+        );
+    }
+
+    #[test]
+    fn fullscreen_guards_preserve_primary_and_cursor() {
+        for policy in [
+            PlanePolicy {
+                experiment: false,
+                ..ON
+            },
+            PlanePolicy {
+                animating: true,
+                ..ON
+            },
+            PlanePolicy { vrr: true, ..ON },
+            PlanePolicy {
+                capturing: true,
+                ..ON
+            },
+            PlanePolicy {
+                transformed: true,
+                ..ON
+            },
+            PlanePolicy {
+                cross_gpu: true,
+                ..ON
+            },
+            PlanePolicy {
+                under_load: true,
+                ..ON
+            },
+        ] {
+            let flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+            assert_eq!(
+                policy.apply(flags, || unreachable!()),
+                flags.difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT)
+            );
+        }
     }
 }

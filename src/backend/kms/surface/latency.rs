@@ -17,7 +17,7 @@ use std::{
 
 // Limit disk use even if the diagnostic variable is left enabled.
 const MAX_FRAMES: usize = 36_000;
-const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns";
+const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct";
 
 #[derive(Default, Debug)]
 pub(super) struct Sample {
@@ -41,6 +41,9 @@ pub(super) struct Sample {
     pub damage_pixels: u64,
     pub blur_count: u32,
     pub blur_ns: u64,
+    pub fullscreen: bool,
+    pub overlay_allowed: bool,
+    pub primary_direct: bool,
 
     target: u64,
     presented: u64,
@@ -63,7 +66,7 @@ impl Sample {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.sequence,
             self.scheduled,
             self.planned,
@@ -90,6 +93,9 @@ impl Sample {
             self.damage_pixels,
             self.blur_count,
             self.blur_ns,
+            self.fullscreen as u8,
+            self.overlay_allowed as u8,
+            self.primary_direct as u8,
         )
     }
 }
@@ -247,7 +253,7 @@ mod tests {
         assert_eq!(row.trim().split(',').count(), HEADER.split(',').count());
         assert_eq!(
             row.trim(),
-            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0"
+            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0"
         );
     }
 }

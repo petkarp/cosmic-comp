@@ -134,3 +134,44 @@ compositor session to apply a change.
 
 To compare runs, enable `COSMIC_KMS_TRACE=1` in both sessions and compare
 frames with similar damage and the same blur count on the same display.
+
+## Repeatable presentation benchmark
+
+Run from the repository root with other FPS probes closed and fixed refresh
+enabled. Keep the display modes, power profile and application workload the
+same across runs. Use a new output directory for each run.
+
+```sh
+bash performance-dashboard/build.sh
+python3 performance-dashboard/benchmark.py target/dashboard/run-01
+```
+
+The first 15 seconds measure simultaneous one-pixel redraws on all outputs.
+The report gives presentation FPS, p95 and worst frame intervals, and the
+number of intervals over 1.5 refresh periods. A long interval can span
+multiple missed refreshes. CPU is expressed relative to one core. Xe render
+usage sums the compositor's reported render engine clients. The next phase
+samples 192 commits per display separately at varied phases after idle gaps.
+These measure client commit to presentation. Application rendering time and
+physical keyboard, mouse and panel delays are outside the measurement.
+
+## Hardware plane experiment
+
+Launch COSMIC with `COSMIC_FULLSCREEN_OVERLAYS=1` to allow extra overlay
+tests on layered fullscreen frames when local rendering, fixed refresh and
+frame budget permit. Animations, pending capture, filtering and mirroring
+keep the fullscreen skip rule. The device's existing scanout restrictions
+still apply. Unset the variable to keep the default fullscreen policy.
+
+For a separate passive measurement, enable `COSMIC_KMS_TRACE=1` at login.
+Leave the display probe off during fullscreen playback because its surface
+can change the plane assignment. Select the current compositor's CSV files.
+
+```sh
+python3 performance-dashboard/planes.py "$XDG_RUNTIME_DIR"/cosmic-kms-"$(pgrep -u "$(id -u)" -xo cosmic-comp)"-*.csv
+```
+
+Each trace stops after 36,000 recorded presentations. The counts distinguish
+direct primary buffers, permission to try overlays and actual overlay use.
+A frame can use both primary and overlay planes. Postprocessed frames are
+excluded because their primary buffer can contain a composited image.
