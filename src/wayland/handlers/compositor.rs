@@ -195,6 +195,23 @@ pub fn frame_time_filter_fn(states: &SurfaceData) -> Kind {
 
 pub const FRAME_TIME_FILTER: KindEvaluation = KindEvaluation::Dynamic(frame_time_filter_fn);
 
+// Smithay clears the title and app ID on a null-buffer commit, before
+// toplevel_destroyed. Retain only the resolved timeout until then.
+#[derive(Default)]
+struct DetachedDelay(Mutex<Option<Duration>>);
+
+pub(crate) fn detached_delay(surface: &WlSurface) -> Option<Duration> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<DetachedDelay>()?
+            .0
+            .lock()
+            .unwrap()
+            .take()
+    })
+}
+
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.common.compositor_state
@@ -222,7 +239,23 @@ impl CompositorHandler for State {
                     .as_ref()
                     .and_then(|assignment| match assignment {
                         BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).ok().cloned(),
-                        _ => None,
+                        BufferAssignment::Removed => {
+                            let data = &surface_data.data_map;
+                            let role = data.get::<Mutex<XdgToplevelSurfaceRoleAttributes>>()?;
+                            let role = role.lock().unwrap();
+                            if let Some(id) = role.app_id.as_deref() {
+                                let delay = state
+                                    .common
+                                    .config
+                                    .cosmic_conf
+                                    .window_replacement
+                                    .delay(id, role.title.as_deref().unwrap_or_default());
+                                let saved = data
+                                    .get_or_insert_threadsafe::<DetachedDelay, _>(Default::default);
+                                *saved.0.lock().unwrap() = Some(delay);
+                            }
+                            None
+                        }
                     })
             });
             if let Some(dmabuf) = maybe_dmabuf {

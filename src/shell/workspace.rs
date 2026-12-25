@@ -667,13 +667,13 @@ impl Workspace {
     }
 
     pub fn unmap_element(&mut self, mapped: &CosmicMapped) -> Option<WorkspaceRestoreData> {
-        self.unmap_element_internal(mapped, false)
+        self.unmap_element_internal(mapped, Duration::ZERO)
     }
 
     fn unmap_element_internal(
         &mut self,
         mapped: &CosmicMapped,
-        closing: bool,
+        delay: Duration,
     ) -> Option<WorkspaceRestoreData> {
         let was_maximized = if mapped.maximized_state.lock().unwrap().is_some() {
             // If surface is maximized then unmaximize it, so it is assigned to only one layer
@@ -701,7 +701,11 @@ impl Workspace {
         if let Ok(state) = self.tiling_layer.unmap_internal_window(
             mapped,
             None,
-            closing && was_maximized.is_none() && mapped.is_window(),
+            if was_maximized.is_none() && mapped.is_window() {
+                delay
+            } else {
+                Duration::ZERO
+            },
         ) {
             return Some(WorkspaceRestoreData::Tiling(TilingRestoreData {
                 state,
@@ -728,6 +732,7 @@ impl Workspace {
     pub(super) fn close_surface<S>(
         &mut self,
         surface: &S,
+        timing: &cosmic_comp_config::WindowReplacement,
     ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
     where
         CosmicSurface: PartialEq<S>,
@@ -736,7 +741,7 @@ impl Workspace {
             .mapped()
             .find(|m| m.is_window() && &m.active_window() == surface)
             .map(|m| m.preview.clone());
-        let result = self.unmap_surface_internal(surface, true)?;
+        let result = self.unmap_surface_internal(surface, Some(timing))?;
         let tiled = matches!(result.1, WorkspaceRestoreData::Tiling(_));
         if let Some(preview) = preview
             && let Some(animation) =
@@ -754,13 +759,13 @@ impl Workspace {
     where
         CosmicSurface: PartialEq<S>,
     {
-        self.unmap_surface_internal(surface, false)
+        self.unmap_surface_internal(surface, None)
     }
 
     fn unmap_surface_internal<S>(
         &mut self,
         surface: &S,
-        closing: bool,
+        timing: Option<&cosmic_comp_config::WindowReplacement>,
     ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
     where
         CosmicSurface: PartialEq<S>,
@@ -818,7 +823,20 @@ impl Workspace {
         // so we can treat mapped as containing only our surface.
 
         let mapped = mapped.clone();
-        let layer = self.unmap_element_internal(&mapped, closing)?;
+        let delay = timing.map_or(Duration::ZERO, |rules| {
+            let window = mapped.active_window();
+            use smithay::wayland::seat::WaylandFocus;
+            let id = window.app_id();
+            if id.is_empty()
+                && window.x11_surface().is_none()
+                && let Some(surface) = window.wl_surface()
+                && let Some(delay) = crate::wayland::handlers::compositor::detached_delay(&surface)
+            {
+                return delay;
+            }
+            rules.delay(&id, &window.title())
+        });
+        let layer = self.unmap_element_internal(&mapped, delay)?;
         Some((mapped.active_window(), layer))
     }
 

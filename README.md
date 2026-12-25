@@ -16,6 +16,33 @@ The effect uses a snapshot of the window's own surfaces. Windows without
 a compatible preview, including tab stacks, use the scale animation.
 Fullscreen surfaces keep their existing transition.
 
+## Tiled window replacement
+
+When a tiled window closes, its neighbors briefly keep their sizes so a
+new window can take its place. This avoids resizing twice when a profile
+picker or splash screen hands off to the main window. The next new tiled
+window in that workspace can reuse the slot, even from a different app.
+
+Edit `~/.config/cosmic/com.system76.CosmicComp/v1/window_replacement`
+to change the timing for future closes. The built-in defaults are
+
+```ron
+(
+    default_ms: 150,
+    rules: [
+        (app_id: "google-chrome", title: "Google Chrome", delay_ms: 450),
+    ],
+)
+```
+
+Rules match the **closing** window in order. The first match wins.
+App IDs ignore ASCII case. Titles match exactly, so the Chrome rule
+also applies to any other Chrome window titled simply `Google Chrome`.
+Omit `title` or use an empty string to cover an entire app. For example,
+add `(app_id: "example-app", delay_ms: 600),` inside `rules`.
+Delays are capped at 2000 ms. Use `(default_ms: 0, rules: [])` for
+immediate reflow everywhere.
+
 ## Development
 
 This project uses [just](https://github.com/casey/just) as a command runner.

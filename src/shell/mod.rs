@@ -926,6 +926,7 @@ pub struct Workspaces {
     theme: cosmic::Theme,
     appearance: AppearanceConfig,
     // Persisted workspace to add on first `output_add`
+    pub(crate) window_replacement: cosmic_comp_config::WindowReplacement,
     persisted_workspaces: Vec<PinnedWorkspace>,
 }
 
@@ -940,6 +941,7 @@ impl Workspaces {
             autotile_behavior: config.cosmic_conf.autotile_behavior,
             theme,
             appearance: config.cosmic_conf.appearance_settings,
+            window_replacement: config.cosmic_conf.window_replacement.clone(),
             persisted_workspaces: config.cosmic_conf.pinned_workspaces.clone(),
         }
     }
@@ -3408,7 +3410,7 @@ impl Shell {
             } else if let Some((surface, _)) = set
                 .workspaces
                 .iter_mut()
-                .find_map(|w| w.close_surface(surface))
+                .find_map(|w| w.close_surface(surface, &self.workspaces.window_replacement))
             {
                 Some(surface)
             } else {

@@ -80,7 +80,6 @@ mod spring;
 pub use self::blocker::*;
 pub use self::grabs::*;
 
-const REPLACEMENT_GRACE: Duration = Duration::from_millis(150);
 const CLOSE_REFLOW: Duration = Duration::from_millis(260);
 
 fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
@@ -1429,14 +1428,14 @@ impl TilingLayout {
         window: &CosmicMapped,
         to: Option<Rectangle<i32, Local>>,
     ) -> Result<Option<RestoreTilingState>, NodeIdError> {
-        self.unmap_internal_window(window, to, false)
+        self.unmap_internal_window(window, to, Duration::ZERO)
     }
 
     pub(crate) fn unmap_internal_window(
         &mut self,
         window: &CosmicMapped,
         to: Option<Rectangle<i32, Local>>,
-        closing: bool,
+        delay: Duration,
     ) -> Result<Option<RestoreTilingState>, NodeIdError> {
         let node_id = window
             .tiling_node_id
@@ -1483,7 +1482,8 @@ impl TilingLayout {
 
         let reservation = state
             .as_ref()
-            .filter(|_| closing && self.last_overview_hover.is_none());
+            .filter(|_| !delay.is_zero() && self.last_overview_hover.is_none())
+            .map(|slot| (slot, delay));
         if self.unmap_window_internal(window, to.is_some(), reservation) {
             if let Some(to) = to {
                 let tree = &mut self
@@ -1549,7 +1549,7 @@ impl TilingLayout {
         &mut self,
         mapped: &CosmicMapped,
         minimizing: bool,
-        reservation: Option<&RestoreTilingState>,
+        reservation: Option<(&RestoreTilingState, Duration)>,
     ) -> bool {
         let tiling_node_id = mapped.tiling_node_id.lock().unwrap().as_ref().cloned();
         let gaps = self.gaps();
@@ -1568,11 +1568,11 @@ impl TilingLayout {
 
             TilingLayout::unmap_internal(&mut tree, &node_id);
 
-            if let Some(slot) = reservation {
+            if let Some((slot, delay)) = reservation {
                 // Keep surviving client buffers at their existing sizes. Calling
                 // update_positions here would already request a full-width buffer.
                 self.queue.push_tree(tree, None, None);
-                self.queue.vacancy = Some((Instant::now() + REPLACEMENT_GRACE, slot.clone()));
+                self.queue.vacancy = Some((Instant::now() + delay, slot.clone()));
                 return true;
             }
 

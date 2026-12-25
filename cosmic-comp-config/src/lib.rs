@@ -77,6 +77,7 @@ pub enum DecorationPreference {
 #[derive(Clone, Debug, PartialEq, CosmicConfigEntry)]
 #[version = 1]
 pub struct CosmicCompConfig {
+    pub window_replacement: WindowReplacement,
     pub workspaces: workspace::WorkspaceConfig,
     pub pinned_workspaces: Vec<workspace::PinnedWorkspace>,
     pub input_default: input::InputConfig,
@@ -157,6 +158,7 @@ impl Default for CosmicCompConfig {
             edge_snap_threshold: 0,
             accessibility_zoom: ZoomConfig::default(),
             appearance_settings: AppearanceConfig::default(),
+            window_replacement: WindowReplacement::default(),
             cursor_hide: CursorHideConfig::default(),
             cursor_shake_to_find: true,
             cursor_size: None,
@@ -458,5 +460,49 @@ mod test {
         assert_eq!(fs.arm_delay(secs(1)), Some(secs(2)));
 
         assert_eq!(OFF.arm_delay(Duration::ZERO), None);
+    }
+}
+
+/// How long a closing tile may be reused before its neighbors expand.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowReplacement {
+    pub default_ms: u64,
+    pub rules: Vec<ReplacementRule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplacementRule {
+    pub app_id: String,
+    #[serde(default)]
+    pub title: String,
+    pub delay_ms: u64,
+}
+
+impl Default for WindowReplacement {
+    fn default() -> Self {
+        Self {
+            default_ms: 150,
+            rules: vec![ReplacementRule {
+                app_id: "google-chrome".into(),
+                title: "Google Chrome".into(),
+                delay_ms: 450,
+            }],
+        }
+    }
+}
+
+impl WindowReplacement {
+    pub fn delay(&self, app_id: &str, title: &str) -> Duration {
+        let ms = self
+            .rules
+            .iter()
+            .find(|rule| {
+                !app_id.is_empty()
+                    && rule.app_id.eq_ignore_ascii_case(app_id)
+                    && (rule.title.is_empty() || rule.title == title)
+            })
+            .map_or(self.default_ms, |rule| rule.delay_ms);
+        Duration::from_millis(ms.min(2000))
     }
 }

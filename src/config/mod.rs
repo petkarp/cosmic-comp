@@ -811,6 +811,11 @@ pub fn change_modifier_state(
 fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut State) {
     for key in &keys {
         match key.as_str() {
+            "window_replacement" => {
+                let new = get_config::<cosmic_comp_config::WindowReplacement>(&config, key);
+                state.common.shell.write().workspaces.window_replacement = new.clone();
+                state.common.config.cosmic_conf.window_replacement = new;
+            }
             "xkb_config" => {
                 let value = get_config::<XkbConfig>(&config, "xkb_config");
                 let seats = state
