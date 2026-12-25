@@ -187,6 +187,9 @@ struct TreeQueue {
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
     animation_start: Option<Instant>,
     origins: HashMap<NodeId, spring::Motion>,
+    // Group view uses scaled coordinates. Keep the last rendered spring
+    // samples separate from the logical geometry sent to clients.
+    drag_samples: Arc<std::sync::Mutex<HashMap<NodeId, spring::Motion>>>,
 }
 
 impl TreeQueue {
@@ -441,6 +444,7 @@ impl TilingLayout {
                 },
                 animation_start: None,
                 origins: HashMap::new(),
+                drag_samples: Default::default(),
             },
             output: output.clone(),
             backdrop_id: Id::new(),
@@ -2501,15 +2505,33 @@ impl TilingLayout {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.queue.pending_drop.is_some()
-            || self.queue.vacancy.is_some()
-            || self.queue.animation_start.is_some()
+        self.queue.animation_start.is_some()
             || self.focus_fade.lock().unwrap().running(Instant::now())
     }
 
+    fn can_preview_drop(&self) -> bool {
+        match (self.queue.animation_start, self.queue.trees.len()) {
+            (None, 1) => true,
+            (Some(_), 2) => self.queue.trees[1].1 == DRAG_REFLOW,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {
+        let hover = self
+            .queue
+            .pending_drop
+            .as_ref()
+            .filter(|_| self.can_preview_drop())
+            .map(|p| p.0);
+        hover
+            .into_iter()
+            .chain(self.queue.vacancy.as_ref().map(|p| p.0))
+            .min()
+    }
+
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
-        if self.queue.animation_start.is_none()
-            && self.queue.trees.len() == 1
+        if self.can_preview_drop()
             && let Some((deadline, _)) = &self.queue.pending_drop
             && Instant::now() >= *deadline
         {
@@ -2579,15 +2601,27 @@ impl TilingLayout {
                         })
                     })
                 };
+            let drag_redirect = duration == DRAG_REFLOW
+                && ready_trees == 2
+                && trees[2].1 == DRAG_REFLOW
+                && self.last_overview_hover.is_some();
             let redirect = elapsed < duration
                 && ready_trees > 1
                 && trees.iter().skip(1).take(ready_trees).all(|(_, d, b)| {
-                    (reverse || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
+                    (reverse || drag_redirect || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
                         && b.as_ref().is_none_or(|b| b.is_processed())
                 });
             if elapsed >= duration || redirect {
-                if redirect {
+                if duration == DRAG_REFLOW {
+                    let mut samples = self.queue.drag_samples.lock().unwrap();
+                    self.queue.origins.clear();
+                    if redirect && drag_redirect {
+                        std::mem::swap(&mut self.queue.origins, &mut *samples);
+                    }
+                    samples.clear();
+                } else if redirect {
                     let frame = spring::Frame {
+                        drag_samples: None,
                         spring: spring::Spring::new(elapsed, duration),
                         origins: &self.queue.origins,
                     };
@@ -4138,15 +4172,24 @@ impl TilingLayout {
             frame_time.saturating_duration_since(start)
         });
         let percentage = layout_progress(elapsed, *duration);
-        let reflow = (elapsed < *duration
+        let drag = *duration == DRAG_REFLOW
             && matches!(
-                *duration,
-                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
-            )
-            && matches!(overview.0, OverviewMode::None))
+                overview.0.active_trigger(),
+                Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
+            );
+        let reflow = (elapsed < *duration
+            && (drag
+                || (matches!(
+                    *duration,
+                    ANIMATION_DURATION
+                        | CLOSE_REFLOW
+                        | MINIMIZE_ANIMATION_DURATION
+                        | RESTORE_DURATION
+                ) && matches!(overview.0, OverviewMode::None))))
         .then(|| spring::Frame {
             spring: spring::Spring::new(elapsed, *duration),
             origins: &self.queue.origins,
+            drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
         });
         let draw_groups = overview.0.alpha();
 
@@ -4309,15 +4352,24 @@ impl TilingLayout {
             frame_time.saturating_duration_since(start)
         });
         let percentage = layout_progress(elapsed, *duration);
-        let reflow = (elapsed < *duration
+        let drag = *duration == DRAG_REFLOW
             && matches!(
-                *duration,
-                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
-            )
-            && matches!(overview.0, OverviewMode::None))
+                overview.0.active_trigger(),
+                Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
+            );
+        let reflow = (elapsed < *duration
+            && (drag
+                || (matches!(
+                    *duration,
+                    ANIMATION_DURATION
+                        | CLOSE_REFLOW
+                        | MINIMIZE_ANIMATION_DURATION
+                        | RESTORE_DURATION
+                ) && matches!(overview.0, OverviewMode::None))))
         .then(|| spring::Frame {
             spring: spring::Spring::new(elapsed, *duration),
             origins: &self.queue.origins,
+            drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
         });
         let draw_groups = overview.0.alpha();
 
@@ -6147,9 +6199,11 @@ fn render_new_tree(
                         ..
                     }
                 );
-                if let Some(frame) =
-                    reflow.filter(|_| !restore && swap_desc.is_none() && scaled_geo.is_none())
-                {
+                if let Some(frame) = reflow.filter(|frame| {
+                    !restore
+                        && swap_desc.is_none()
+                        && (scaled_geo.is_none() || frame.drag_samples.is_some())
+                }) {
                     let current = frame.geometry(&node_id, old_geo, new_geo);
                     (
                         current,

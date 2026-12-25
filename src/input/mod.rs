@@ -446,6 +446,19 @@ impl State {
                     // Cursor hiding schedules its own redraw on a visibility change.
                     // Ordinary client typing will damage the output on surface commit.
                     if forwarded && self.common.shell.read().input_redraw_is_local() {
+                        // Give the focused client a head start on its commit before
+                        // shell maintenance. The regular flush retries backpressure.
+                        if state == KeyState::Pressed
+                            && let Some(focus) = keyboard.current_focus()
+                            && let Some(surface) = focus.wl_surface()
+                            && let Some(client) = surface.client()
+                        {
+                            let _ = self
+                                .common
+                                .display_handle
+                                .backend_handle()
+                                .flush(Some(client.id()));
+                        }
                         *redraw = InputRedraw::ClientCommit;
                     }
                 }
@@ -1227,7 +1240,7 @@ impl State {
                     .cloned();
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
-                    notify_cursor_activity(self, &seat, PointerEventKind::Other);
+                    let revealed = notify_cursor_activity(self, &seat, PointerEventKind::Other);
 
                     if self.source_modifiers(&backend_id, &seat).logo
                         && self
@@ -1305,6 +1318,20 @@ impl State {
                             }
                         }
                         let ptr = seat.get_pointer().unwrap();
+                        // A scroll delivered to a client changes pixels on its
+                        // next commit. Avoid racing that commit with an empty
+                        // redraw on every monitor. Keep shell UI and grabs eager.
+                        if !revealed
+                            && !ptr.is_grabbed()
+                            && matches!(
+                                ptr.current_focus(),
+                                Some(PointerFocusTarget::WlSurface { .. })
+                            )
+                            && self.common.shell.read().input_redraw_is_local()
+                            && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
+                        {
+                            *redraw = InputRedraw::ClientCommit;
+                        }
                         ptr.axis(self, frame);
                         ptr.frame(self);
                     }
@@ -1414,18 +1441,6 @@ impl State {
 
                             gesture_state.action = activate_action;
                         }
-
-                        match gesture_state.action {
-                            Some(x @ SwipeAction::NextWorkspace)
-                            | Some(x @ SwipeAction::PrevWorkspace) => {
-                                self.common.shell.write().update_workspace_delta(
-                                    &seat.active_output(),
-                                    gesture_state.delta,
-                                    matches!(x, SwipeAction::NextWorkspace),
-                                )
-                            }
-                            _ => {}
-                        }
                     } else {
                         let pointer = seat.get_pointer().unwrap();
                         pointer.gesture_swipe_update(
@@ -1439,6 +1454,16 @@ impl State {
 
                     if let Some(action) = activate_action {
                         self.handle_swipe_action(action, &seat);
+                    }
+                    // Activation must happen before the first movement sample.
+                    if let Some(g) = self.common.gesture_state.as_ref()
+                        && let Some(action) = g.action
+                    {
+                        self.common.shell.write().update_workspace_delta(
+                            &seat.active_output(),
+                            g.delta,
+                            matches!(action, SwipeAction::NextWorkspace),
+                        );
                     }
                 }
             }
@@ -1455,18 +1480,13 @@ impl State {
                     if let Some(ref gesture_state) = self.common.gesture_state {
                         match gesture_state.action {
                             Some(SwipeAction::NextWorkspace) | Some(SwipeAction::PrevWorkspace) => {
-                                let velocity = gesture_state.velocity();
-                                let norm_velocity =
-                                    if self.common.config.cosmic_conf.workspaces.workspace_layout
-                                        == WorkspaceLayout::Horizontal
-                                    {
-                                        velocity / seat.active_output().geometry().size.w as f64
-                                    } else {
-                                        velocity / seat.active_output().geometry().size.h as f64
-                                    };
+                                let velocity = gesture_state.release_velocity(
+                                    Duration::from_millis(event.time().millis() as u64),
+                                );
                                 let _ = self.common.shell.write().end_workspace_swipe(
                                     &seat.active_output(),
-                                    norm_velocity,
+                                    velocity,
+                                    event.cancelled(),
                                     &mut self.common.workspace_state.update(),
                                 );
                             }

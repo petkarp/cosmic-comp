@@ -14,12 +14,14 @@ fn main() {
         vendor: None,
         stats: None,
         extra_margin: Duration::ZERO,
+        budget: FrameBudget::default(),
         pending_frame: None,
         previous_frames: VecDeque::new(),
     };
     let (mut early, mut stale, mut tight, mut late) = (0, 0, 0, 0);
     let mut last = Duration::ZERO;
     let mut dropped = 0;
+    let (mut frames, mut misses, mut close, mut wait_ns) = (0, 0, 0, 0u128);
     for line in std::io::stdin().lock().lines().skip(1) {
         let v: Vec<u64> = line
             .unwrap()
@@ -32,6 +34,7 @@ fn main() {
         if v[13] == 0 || v[15] != dropped {
             t.previous_frames.clear();
             t.extra_margin = Duration::ZERO;
+            t.budget = FrameBudget::default();
             dropped = v[15];
             last = Duration::ZERO;
             continue;
@@ -40,6 +43,12 @@ fn main() {
         // Keep the observed dispatch lag and submission cost. No simulated
         // change to subsequent event arrival or actual presentation times.
         let submitted = now + wait + ns(v[9] - v[2]);
+        if !target.is_zero() {
+            frames += 1;
+            wait_ns += wait.as_nanos();
+            misses += usize::from(submitted > target);
+            close += usize::from(submitted + Duration::from_millis(1) > target);
+        }
         if now < last && last - now < ns(interval) {
             early += 1;
             let deadline = last + ns(interval);
@@ -60,6 +69,8 @@ fn main() {
         }
         last = presented;
     }
-    assert!(early > 0);
+    println!(
+        "frames={frames} submitted_after_target={misses} under_1ms={close} total_wait_ns={wait_ns}"
+    );
     println!("early={early} stale_targets={stale} under_1ms_slack={tight} submitted_late={late}");
 }

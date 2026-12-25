@@ -89,6 +89,39 @@ impl GestureState {
         self.trim_history();
     }
 
+    /// Recent signed travel in gesture units per second. Discard momentum
+    /// after a pause and weight the last direction more heavily on reversal.
+    pub fn release_velocity(&self, released: Duration) -> f64 {
+        let Some(last) = self.history.back() else {
+            return 0.;
+        };
+        let Some(age) = released.checked_sub(last.timestamp) else {
+            return 0.;
+        };
+        let decay = (1. - age.as_secs_f64() / 0.080).max(0.);
+        let mut weighted_distance = 0.;
+        let mut weighted_seconds = 0.;
+        for (now, before) in self
+            .history
+            .iter()
+            .rev()
+            .zip(self.history.iter().rev().skip(1))
+        {
+            let time = last.timestamp - before.timestamp;
+            if time > Duration::from_millis(80) {
+                break;
+            }
+            let weight = 1. - (last.timestamp - now.timestamp).as_secs_f64() / 0.080;
+            weighted_distance += now.delta * weight;
+            weighted_seconds += (now.timestamp - before.timestamp).as_secs_f64() * weight;
+        }
+        if weighted_seconds <= 0. {
+            0.
+        } else {
+            decay * weighted_distance / weighted_seconds
+        }
+    }
+
     /// Computes the current gesture velocity.
     pub fn velocity(&self) -> f64 {
         let (Some(first), Some(last)) = (self.history.front(), self.history.back()) else {
@@ -170,4 +203,21 @@ impl RubberBand {
         let diff = (x - clamped).abs();
         self.derivative(diff)
     }
+}
+
+#[test]
+fn release_momentum_tracks_reversals_and_pauses() {
+    let mut g = GestureState::new(4);
+    let ms = Duration::from_millis;
+    for t in [0, 10, 20, 30] {
+        g.push(4., ms(t));
+    }
+    assert!((g.release_velocity(ms(30)) - 400.).abs() < 1e-6);
+    assert!((g.release_velocity(ms(70)) - 200.).abs() < 1e-6);
+    assert_eq!(g.release_velocity(ms(120)), 0.);
+    for t in [40, 50, 60] {
+        g.push(-4., ms(t));
+    }
+    assert!(g.release_velocity(ms(60)) < 0.);
+    assert_eq!(g.release_velocity(ms(1)), 0.);
 }

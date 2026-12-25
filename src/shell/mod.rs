@@ -129,7 +129,27 @@ use self::{
 const ANIMATION_DURATION: Duration = Duration::from_millis(200);
 const GESTURE_MAX_LENGTH: f64 = 150.0;
 const GESTURE_POSITION_THRESHOLD: f64 = 0.5;
-const GESTURE_VELOCITY_THRESHOLD: f64 = 0.02;
+// Project a short, bounded coast in workspace units. Both distance and
+// velocity use the touchpad travel scale, independent of the output size.
+fn swipe_release(progress: f64, speed: f64, cancelled: bool) -> (bool, f64) {
+    if cancelled || !speed.is_finite() {
+        return (false, 0.);
+    }
+    let velocity = (speed / GESTURE_MAX_LENGTH).clamp(-6., 6.);
+    let advance = progress + velocity * 0.1 > GESTURE_POSITION_THRESHOLD;
+    // Returning swaps the workspace pair and hence the spring's coordinate axis.
+    (advance, if advance { velocity } else { -velocity })
+}
+
+#[test]
+fn swipe_projects_momentum_and_respects_cancellation() {
+    assert_eq!(swipe_release(0.35, 300., false), (true, 2.));
+    assert_eq!(swipe_release(0.35, 0., false), (false, -0.));
+    assert_eq!(swipe_release(0.65, -300., false), (false, 2.));
+    assert_eq!(swipe_release(0.65, -30., false), (true, -0.2));
+    assert_eq!(swipe_release(0.95, 900., true), (false, 0.));
+    assert_eq!(swipe_release(0.1, 9000., false), (true, 6.));
+}
 const MOVE_GRAB_Y_OFFSET: f64 = 16.;
 const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(5);
 
@@ -1883,6 +1903,7 @@ impl Shell {
         &mut self,
         output: &Output,
         velocity: f64,
+        cancelled: bool,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> Result<Point<i32, Global>, InvalidWorkspaceIndex> {
         match &mut self.workspaces.mode {
@@ -1902,24 +1923,18 @@ impl Shell {
                         },
                     )) = set.previously_active
                     {
-                        if (velocity > 0.0 && velocity.abs() >= GESTURE_VELOCITY_THRESHOLD)
-                            || (velocity.abs() < GESTURE_VELOCITY_THRESHOLD
-                                && delta.abs() > GESTURE_POSITION_THRESHOLD)
-                        {
+                        let (advance, velocity) = swipe_release(delta, velocity, cancelled);
+                        if advance {
                             set.activate(
                                 set.active,
-                                WorkspaceDelta::new_gesture_end(
-                                    delta.abs(),
-                                    velocity.abs(),
-                                    forward,
-                                ),
+                                WorkspaceDelta::new_gesture_end(delta.abs(), velocity, forward),
                                 workspace_state,
                             )?;
                         } else {
                             set.activate_previous(
                                 WorkspaceDelta::new_gesture_end(
                                     1.0 - delta.abs(),
-                                    velocity.abs(),
+                                    velocity,
                                     !forward,
                                 ),
                                 workspace_state,
@@ -1946,24 +1961,18 @@ impl Shell {
                         },
                     )) = set.previously_active
                     {
-                        if (velocity > 0.0 && velocity.abs() >= GESTURE_VELOCITY_THRESHOLD)
-                            || (velocity.abs() < GESTURE_VELOCITY_THRESHOLD
-                                && delta.abs() > GESTURE_POSITION_THRESHOLD)
-                        {
+                        let (advance, velocity) = swipe_release(delta, velocity, cancelled);
+                        if advance {
                             set.activate(
                                 set.active,
-                                WorkspaceDelta::new_gesture_end(
-                                    delta.abs(),
-                                    velocity.abs(),
-                                    forward,
-                                ),
+                                WorkspaceDelta::new_gesture_end(delta.abs(), velocity, forward),
                                 workspace_state,
                             )?;
                         } else {
                             set.activate_previous(
                                 WorkspaceDelta::new_gesture_end(
                                     1.0 - delta.abs(),
-                                    velocity.abs(),
+                                    velocity,
                                     !forward,
                                 ),
                                 workspace_state,

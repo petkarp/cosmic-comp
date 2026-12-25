@@ -78,6 +78,7 @@ impl Spring {
 pub(super) struct Frame<'a> {
     pub spring: Spring,
     pub origins: &'a HashMap<NodeId, Motion>,
+    pub drag_samples: Option<&'a std::sync::Mutex<HashMap<NodeId, Motion>>>,
 }
 
 impl Frame<'_> {
@@ -90,7 +91,11 @@ impl Frame<'_> {
         self.spring.sample(start, target)
     }
     pub(super) fn geometry(self, id: &NodeId, old: Rect, target: Rect) -> Rect {
-        self.sample(id, old, target).rect()
+        let motion = self.sample(id, old, target);
+        if let Some(samples) = self.drag_samples {
+            samples.lock().unwrap().insert(id.clone(), motion);
+        }
+        motion.rect()
     }
     // Allocate only on interruption. Never change committed layout geometry
     // or send intermediate configure requests to clients.
@@ -123,6 +128,32 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drag_redirect_starts_at_last_scaled_sample() {
+        let mut tree = Tree::new();
+        let id = tree
+            .insert(id_tree::Node::new(()), id_tree::InsertBehavior::AsRoot)
+            .unwrap();
+        let samples = std::sync::Mutex::new(HashMap::new());
+        let d = Duration::from_millis(155);
+        let frame = Frame {
+            spring: Spring::new(d / 3, d),
+            origins: &HashMap::new(),
+            drag_samples: Some(&samples),
+        };
+        let visible = frame.geometry(&id, tile(400), tile(800));
+        let origins = samples.into_inner().unwrap();
+        let reverse = Frame {
+            spring: Spring::new(Duration::ZERO, d),
+            origins: &origins,
+            drag_samples: None,
+        };
+        let first = reverse.sample(&id, tile(800), tile(300));
+        assert_eq!(first.rect(), visible);
+        assert!(first.speed[2] > 0.);
+        assert_eq!(first.speed, origins[&id].speed);
+    }
+
     fn tile(w: i32) -> Rect {
         Rectangle::new((8, 40).into(), (w, 1000).into())
     }

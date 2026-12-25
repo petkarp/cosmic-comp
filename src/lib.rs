@@ -196,6 +196,9 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
         warn!(?err, "Failed to watch theme");
     }
 
+    // One wakeup for all outputs. A pending layout decision needs no frames
+    // until its deadline. The normal dispatch callback applies the change.
+    let mut layout_timer = None;
     // run the event loop
     event_loop.run(None, &mut state, |state| {
         // shall we shut down?
@@ -219,6 +222,29 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
 
         {
             let shell = state.common.shell.read();
+            let deadline = shell
+                .workspaces
+                .spaces()
+                .filter_map(|space| space.tiling_layer.next_layout_deadline())
+                .min();
+            if layout_timer.map(|(at, _)| at) != deadline {
+                if let Some((_, token)) = layout_timer.take() {
+                    state.common.event_loop_handle.remove(token);
+                }
+                if let Some(at) = deadline {
+                    match state
+                        .common
+                        .event_loop_handle
+                        .insert_source(Timer::from_deadline(at), |_, _, _| TimeoutAction::Drop)
+                    {
+                        Ok(token) => layout_timer = Some((at, token)),
+                        Err(err) => {
+                            warn!("Failed to schedule layout deadline: {err}");
+                            state.common.event_loop_signal.wakeup();
+                        }
+                    }
+                }
+            }
             for output in shell.animation_outputs() {
                 state.backend.schedule_render(output);
             }

@@ -378,10 +378,12 @@ impl Timings {
         };
         let mut wait = self.render_delay(delay);
         let interval = self.refresh_interval();
-        // An early fixed-refresh callback can leave a whole period ahead.
-        // Allow fresh commits to join this frame, but keep most of the
-        // period available for draw spikes that the moving mean misses.
-        if !self.vrr && delay > interval {
+        // A vblank can be dispatched on either side of its timestamp.
+        // Keep the same headroom through that jitter window, while allowing
+        // later client commits to join the frame under the normal policy.
+        let jitter = (interval / 16).min(Duration::from_micros(750));
+        let near_vblank = delay >= interval.saturating_sub(jitter);
+        if !self.vrr && !interval.is_zero() && near_vblank {
             wait = wait.min(interval / 4);
         }
         (target, wait)
@@ -736,6 +738,32 @@ mod tests {
     }
 
     #[test]
+    fn vblank_dispatch_jitter_preserves_headroom_at_60_and_100_hz() {
+        for period in [16_666_667, 10_000_000] {
+            let interval = Duration::from_nanos(period);
+            let mut t = fixed_refresh();
+            t.set_refresh_interval(Some(interval));
+            for i in 1..=5 {
+                let end = interval * i;
+                t.previous_frames.push_back(Frame {
+                    render_start: (end - Duration::from_millis(2)).into(),
+                    render_duration_elements: Duration::ZERO,
+                    render_duration_draw: Duration::from_millis(1),
+                    presentation_submitted: (end - Duration::from_millis(1)).into(),
+                    presentation_presented: end.into(),
+                });
+            }
+            let last = interval * 5;
+            let delta = Duration::from_micros(500);
+            for now in [last - delta, last, last + delta] {
+                assert_eq!(t.next_frame(now), (last + interval, interval / 4));
+            }
+            t.set_vrr(true);
+            assert!(t.next_frame(last + delta).1 > interval / 4);
+        }
+    }
+
+    #[test]
     fn early_callback_caps_wait_without_delaying_slow_frames() {
         let ms = Duration::from_millis;
         for period in [4, 8, 16, 32] {
@@ -784,7 +812,11 @@ mod tests {
         assert_eq!((target, delay), (ms(116), ms(4)));
         t.update_margin(target, ms(116), ms(110), Duration::ZERO);
         assert!(t.extra_margin.is_zero());
-        assert_eq!(t.next_frame(ms(100)), (ms(116), ms(5)));
+        assert_eq!(t.next_frame(ms(100)), (ms(116), ms(4)));
+        assert_eq!(
+            t.next_frame(ms(100) + Duration::from_micros(250)),
+            (ms(116), ms(4))
+        );
         t.set_vrr(true);
         assert_eq!(t.next_frame(ms(99)), (ms(100), ms(0)));
         assert_eq!(t.stats.unwrap().early_predictions, 1);
