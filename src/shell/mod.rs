@@ -3051,19 +3051,15 @@ impl Shell {
                 toplevel_enter_workspace(&window.active_window(), &workspace.handle);
 
                 if workspace.tiling_enabled {
-                    workspace.tiling_layer.remap(
+                    workspace.tiling_layer.remap_from_fullscreen(
                         window.clone(),
-                        Some(fullscreen_geometry),
                         None,
                         Some(workspace.focus_stack.get(seat).iter()),
                     );
                 } else {
-                    workspace.floating_layer.map_internal(
-                        window.clone(),
-                        None,
-                        None,
-                        Some(fullscreen_geometry),
-                    );
+                    workspace
+                        .floating_layer
+                        .map_internal(window.clone(), None, None, None);
                 }
             }
             Some(FullscreenRestoreState::Floating {
@@ -3080,7 +3076,7 @@ impl Shell {
                     window.clone(),
                     Some(geometry.loc),
                     Some(geometry.size.as_logical()),
-                    Some(fullscreen_geometry),
+                    None,
                 );
                 if was_maximized {
                     let mut state = window.maximized_state.lock().unwrap();
@@ -3109,9 +3105,8 @@ impl Shell {
             }) => {
                 if workspace.tiling_enabled {
                     let focus_stack = workspace.focus_stack.get(seat);
-                    workspace.tiling_layer.remap(
+                    workspace.tiling_layer.remap_from_fullscreen(
                         window.clone(),
-                        Some(fullscreen_geometry),
                         state,
                         Some(focus_stack.iter()),
                     );
@@ -3132,12 +3127,9 @@ impl Shell {
                         );
                     }
                 } else {
-                    workspace.floating_layer.map_internal(
-                        window.clone(),
-                        None,
-                        None,
-                        Some(fullscreen_geometry),
-                    );
+                    workspace
+                        .floating_layer
+                        .map_internal(window.clone(), None, None, None);
 
                     if was_maximized {
                         let geometry = workspace.floating_layer.element_geometry(&window).unwrap();
@@ -5358,7 +5350,7 @@ impl Shell {
             mapped.set_fullscreen(surface, true);
 
             let from = workspace.element_geometry(&mapped).unwrap();
-            let (surface, state) = workspace.unmap_surface(surface).unwrap();
+            let (surface, state) = workspace.unmap_for_fullscreen(surface).unwrap();
             window = surface;
             let handle = workspace.handle;
 

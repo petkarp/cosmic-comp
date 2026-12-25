@@ -80,6 +80,35 @@ mod spring;
 pub use self::blocker::*;
 pub use self::grabs::*;
 
+// A fullscreen return is already animated by Workspace. A queued
+// recalculation (for example when the panel reappears) must not turn
+// the same tile into a newly opened, fading window during queue merge.
+const FULLSCREEN_RETURN: Duration = Duration::from_nanos(1);
+
+fn merged_duration(a: Duration, b: Duration) -> Duration {
+    match (a, b) {
+        (FULLSCREEN_RETURN, ANIMATION_DURATION | Duration::ZERO)
+        | (ANIMATION_DURATION | Duration::ZERO, FULLSCREEN_RETURN) => FULLSCREEN_RETURN,
+        _ => a.max(b),
+    }
+}
+
+#[test]
+fn fullscreen_recalculation_does_not_fade_the_returning_tile() {
+    for pair in [
+        (FULLSCREEN_RETURN, ANIMATION_DURATION),
+        (ANIMATION_DURATION, FULLSCREEN_RETURN),
+    ] {
+        let duration = merged_duration(pair.0, pair.1);
+        assert!(playback_duration(duration).is_zero());
+        assert_eq!(layout_progress(Duration::ZERO, duration), 1.);
+    }
+    assert_eq!(
+        merged_duration(FULLSCREEN_RETURN, RESTORE_DURATION),
+        RESTORE_DURATION
+    );
+}
+
 const CLOSE_REFLOW: Duration = Duration::from_millis(260);
 
 use crate::config::animations as motion;
@@ -88,6 +117,7 @@ use crate::config::animations as motion;
 // tags stable even when two effects are configured to take the same time.
 fn playback_duration(kind: Duration) -> Duration {
     match kind {
+        FULLSCREEN_RETURN => Duration::ZERO,
         ANIMATION_DURATION => motion::duration(|a| a.resize_ms),
         MINIMIZE_ANIMATION_DURATION => motion::duration(|a| a.minimize_ms),
         RESTORE_DURATION => motion::duration(|a| a.restore_ms),
@@ -117,7 +147,7 @@ fn split_fade_is_monotonic_and_finishes_before_resize() {
 }
 
 fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
-    if duration.is_zero() {
+    if playback_duration(duration).is_zero() {
         return 1.;
     }
     let t = (elapsed.as_secs_f32() / playback_duration(duration).as_secs_f32()).min(1.);
@@ -722,6 +752,30 @@ impl TilingLayout {
         );
         let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
         self.queue.push_tree(tree, duration, blocker);
+    }
+
+    pub(in crate::shell) fn remap_from_fullscreen<'a>(
+        &mut self,
+        window: CosmicMapped,
+        tiling_state: Option<RestoreTilingState>,
+        focus_stack: Option<impl Iterator<Item = &'a FocusTarget> + 'a>,
+    ) {
+        // The fullscreen surface owns the transition. A minimize_rect here
+        // would launch a second animation from the dock. Retain the configure
+        // blocker so we don't expose an unready client.
+        let len = self.queue.trees.len();
+        self.remap(window, None, tiling_state, focus_stack);
+        if self.queue.trees.len() > len {
+            self.queue.trees.back_mut().unwrap().1 = FULLSCREEN_RETURN;
+            // Stop a hidden reflow before it can delay the return.
+            for (_, duration, _) in self.queue.trees.iter_mut().skip(1).rev().skip(1) {
+                if *duration == ANIMATION_DURATION {
+                    *duration = Duration::ZERO;
+                } else if !duration.is_zero() {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn remap<'a>(
@@ -2885,7 +2939,7 @@ impl TilingLayout {
                 .drain(1..ready_trees)
                 .fold(None, |res, (_, duration, _)| {
                     Some(
-                        res.map(|old_duration: Duration| old_duration.max(duration))
+                        res.map(|old_duration: Duration| merged_duration(old_duration, duration))
                             .unwrap_or(duration),
                     )
                 })
@@ -2906,7 +2960,7 @@ impl TilingLayout {
         if ready_trees > 0 {
             let (_, duration, _) = self.queue.trees.get_mut(1).unwrap();
             *duration = other_duration
-                .map(|other| other.max(*duration))
+                .map(|other| merged_duration(other, *duration))
                 .unwrap_or(*duration);
             self.queue.animation_start = Some(now);
         }

@@ -230,6 +230,62 @@ impl PartialEq for FullscreenSurface {
     }
 }
 
+// Mirroring elapsed time on the same symmetric curve preserves the
+// current rectangle when fullscreen is toggled before the previous move ends.
+fn reverse_fullscreen(now: Instant, started: Option<Instant>) -> Instant {
+    let remaining = started.map_or(Duration::ZERO, |start| {
+        FULLSCREEN_ANIMATION_DURATION.saturating_sub(now.saturating_duration_since(start))
+    });
+    now - remaining
+}
+
+fn fullscreen_rect(
+    tile: Rectangle<i32, Local>,
+    output: Rectangle<i32, Local>,
+    elapsed: Duration,
+    exiting: bool,
+) -> Rectangle<i32, Local> {
+    let elapsed = elapsed.min(FULLSCREEN_ANIMATION_DURATION);
+    let at = if exiting {
+        FULLSCREEN_ANIMATION_DURATION - elapsed
+    } else {
+        elapsed
+    };
+    ease(
+        EaseInOutCubic,
+        EaseRectangle(tile),
+        EaseRectangle(output),
+        at.as_secs_f64() / FULLSCREEN_ANIMATION_DURATION.as_secs_f64(),
+    )
+    .0
+}
+
+#[test]
+fn fullscreen_reversal_keeps_position() {
+    let tile = Rectangle::new((1918, 32).into(), (1904, 2016).into());
+    let output = Rectangle::from_size((3840, 2160).into());
+    let start = Instant::now();
+    for ms in 0..=200 {
+        let elapsed = Duration::from_millis(ms);
+        let now = start + elapsed;
+        let reverse = reverse_fullscreen(now, Some(start));
+        assert_eq!(
+            fullscreen_rect(tile, output, elapsed, false),
+            fullscreen_rect(tile, output, now - reverse, true)
+        );
+        assert_eq!(reverse_fullscreen(now, Some(reverse)), start);
+    }
+    assert_eq!(
+        fullscreen_rect(tile, output, Duration::from_secs(1), false),
+        output
+    );
+    assert_eq!(
+        fullscreen_rect(tile, output, Duration::from_secs(1), true),
+        tile
+    );
+    assert_eq!(reverse_fullscreen(start, None), start);
+}
+
 impl FullscreenSurface {
     pub fn is_animating(&self) -> bool {
         self.start_at.is_some() || self.ended_at.is_some()
@@ -768,7 +824,7 @@ impl Workspace {
             .mapped()
             .find(|m| m.is_window() && &m.active_window() == surface)
             .map(|m| m.preview.clone());
-        let result = self.unmap_surface_internal(surface, Some(timing))?;
+        let result = self.unmap_surface_internal(surface, Some(timing), Duration::ZERO)?;
         let tiled = matches!(result.1, WorkspaceRestoreData::Tiling(_));
         if let Some(preview) = preview
             && let Some(animation) =
@@ -786,13 +842,25 @@ impl Workspace {
     where
         CosmicSurface: PartialEq<S>,
     {
-        self.unmap_surface_internal(surface, None)
+        self.unmap_surface_internal(surface, None, Duration::ZERO)
+    }
+
+    pub(super) fn unmap_for_fullscreen<S>(
+        &mut self,
+        surface: &S,
+    ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        // Leave the neighboring clients at their current sizes until covered.
+        self.unmap_surface_internal(surface, None, FULLSCREEN_ANIMATION_DURATION)
     }
 
     fn unmap_surface_internal<S>(
         &mut self,
         surface: &S,
         timing: Option<&cosmic_comp_config::WindowReplacement>,
+        fallback_delay: Duration,
     ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
     where
         CosmicSurface: PartialEq<S>,
@@ -850,7 +918,7 @@ impl Workspace {
         // so we can treat mapped as containing only our surface.
 
         let mapped = mapped.clone();
-        let delay = timing.map_or(Duration::ZERO, |rules| {
+        let delay = timing.map_or(fallback_delay, |rules| {
             let window = mapped.active_window();
             use smithay::wayland::seat::WaylandFocus;
             let id = window.app_id();
@@ -887,6 +955,28 @@ impl Workspace {
 
         full_geo
     }
+    fn animated_fullscreen_geometry(
+        &self,
+        fs: &FullscreenSurface,
+        now: Instant,
+    ) -> Rectangle<i32, Local> {
+        let Some(start) = fs.start_at.or(fs.ended_at) else {
+            return self.fullscreen_geometry_for(fs);
+        };
+        // A configure can change the client buffer midway through the transition.
+        // Keep the output endpoint independent of the current buffer dimensions.
+        let output = Rectangle::from_size(self.output.geometry().size.as_local());
+        let Some(tile) = fs.previous_geometry else {
+            return self.fullscreen_geometry_for(fs);
+        };
+        fullscreen_rect(
+            tile,
+            output,
+            now.saturating_duration_since(start),
+            fs.ended_at.is_some(),
+        )
+    }
+
     pub fn fullscreen_geometry_for(&self, fullscreen: &FullscreenSurface) -> Rectangle<i32, Local> {
         self.fullscreen_geometry_for_surface(&fullscreen.surface)
     }
@@ -1399,11 +1489,21 @@ impl Workspace {
         }
 
         self.dirty.store(true, Ordering::SeqCst);
+        let now = Instant::now();
+        let reversing = self
+            .fullscreen_surfaces
+            .iter()
+            .position(|f| f.ended_at.is_some() && &f.surface == window)
+            .map(|idx| self.fullscreen_surfaces.remove(idx));
+        let start = reverse_fullscreen(now, reversing.as_ref().and_then(|f| f.ended_at));
+        let previous_geometry = reversing
+            .and_then(|f| f.previous_geometry)
+            .or(previous_geometry);
         self.fullscreen_surfaces.push(FullscreenSurface {
             surface: window.clone(),
             previous_state: restore,
             previous_geometry,
-            start_at: Some(Instant::now()),
+            start_at: Some(start),
             ended_at: None,
         });
     }
@@ -1464,19 +1564,7 @@ impl Workspace {
             focus_stack.retain(|t| t != &surface.surface);
         }
 
-        surface.ended_at = Some(
-            Instant::now()
-                - (FULLSCREEN_ANIMATION_DURATION
-                    - surface
-                        .start_at
-                        .take()
-                        .map(|earlier| {
-                            Instant::now()
-                                .duration_since(earlier)
-                                .min(FULLSCREEN_ANIMATION_DURATION)
-                        })
-                        .unwrap_or(FULLSCREEN_ANIMATION_DURATION)),
-        );
+        surface.ended_at = Some(reverse_fullscreen(Instant::now(), surface.start_at.take()));
 
         Some((
             surface.surface.clone(),
@@ -1776,50 +1864,7 @@ impl Workspace {
         let mut fullscreen_elements = SmallVec::<[WorkspaceRenderElement<R>; 2]>::new_const();
         let mut render_fullscreen =
             |fullscreen: &FullscreenSurface, renderer: &mut R, output_scale: f64| {
-                let fullscreen_geo = self.fullscreen_geometry_for(fullscreen);
-                let previous_geo = fullscreen
-                    .previous_geometry
-                    .as_ref()
-                    .unwrap_or(&fullscreen_geo);
-
-                let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
-                    (Some(started), _) => {
-                        let duration = frame_time
-                            .saturating_duration_since(started)
-                            .min(FULLSCREEN_ANIMATION_DURATION)
-                            .as_secs_f64()
-                            / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
-                        (
-                            ease(
-                                EaseInOutCubic,
-                                EaseRectangle(*previous_geo),
-                                EaseRectangle(fullscreen_geo),
-                                duration,
-                            )
-                            .0,
-                            ease(EaseInOutCubic, 0.0, 1.0, duration),
-                        )
-                    }
-                    (_, Some(ended)) => {
-                        let duration = frame_time
-                            .saturating_duration_since(ended)
-                            .min(FULLSCREEN_ANIMATION_DURATION)
-                            .as_secs_f64()
-                            / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
-                        (
-                            ease(
-                                EaseInOutCubic,
-                                EaseRectangle(fullscreen_geo),
-                                EaseRectangle(*previous_geo),
-                                duration,
-                            )
-                            .0,
-                            ease(EaseInOutCubic, 1.0, 0.0, duration),
-                        )
-                    }
-                    (None, None) => (fullscreen_geo, 1.0),
-                };
-
+                let target_geo = self.animated_fullscreen_geometry(fullscreen, frame_time);
                 let render_loc = target_geo
                     .loc
                     .as_logical()
@@ -1840,8 +1885,12 @@ impl Workspace {
                     }
                 };
 
+                // Resolve stacking before push_render_elements takes surface locks.
+                let on_top = fullscreen_focused
+                    || (fullscreen.ended_at.is_some()
+                        && self.element_for_surface(&fullscreen.surface).is_some());
                 let mut fullscreen_push = |elem: SurfaceRenderElement<R>| {
-                    if fullscreen_focused {
+                    if on_top {
                         push(animation_rescale(elem.into()))
                     } else {
                         fullscreen_elements.push(animation_rescale(elem.into()))
@@ -1851,7 +1900,7 @@ impl Workspace {
                     renderer,
                     render_loc,
                     output_scale.into(),
-                    alpha,
+                    1.0,
                     Some(true),
                     scanout_node,
                     false,
@@ -2035,50 +2084,7 @@ impl Workspace {
         let top_fullscreen = self.get_fullscreen(last_active_seat);
 
         if let Some(fullscreen) = top_fullscreen {
-            let fullscreen_geo = self.fullscreen_geometry_for(fullscreen);
-            let previous_geo = fullscreen
-                .previous_geometry
-                .as_ref()
-                .unwrap_or(&fullscreen_geo);
-
-            let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
-                (Some(started), _) => {
-                    let duration = frame_time
-                        .saturating_duration_since(started)
-                        .min(FULLSCREEN_ANIMATION_DURATION)
-                        .as_secs_f64()
-                        / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
-                    (
-                        ease(
-                            EaseInOutCubic,
-                            EaseRectangle(*previous_geo),
-                            EaseRectangle(fullscreen_geo),
-                            duration,
-                        )
-                        .0,
-                        ease(EaseInOutCubic, 0.0, 1.0, duration),
-                    )
-                }
-                (_, Some(ended)) => {
-                    let duration = frame_time
-                        .saturating_duration_since(ended)
-                        .min(FULLSCREEN_ANIMATION_DURATION)
-                        .as_secs_f64()
-                        / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
-                    (
-                        ease(
-                            EaseInOutCubic,
-                            EaseRectangle(fullscreen_geo),
-                            EaseRectangle(*previous_geo),
-                            duration,
-                        )
-                        .0,
-                        ease(EaseInOutCubic, 1.0, 0.0, duration),
-                    )
-                }
-                (None, None) => (fullscreen_geo, 1.0),
-            };
-
+            let target_geo = self.animated_fullscreen_geometry(fullscreen, frame_time);
             let render_loc = target_geo
                 .loc
                 .as_logical()
@@ -2088,7 +2094,7 @@ impl Workspace {
                 renderer,
                 render_loc,
                 output_scale.into(),
-                alpha,
+                1.0,
                 scanout_node,
                 0,
                 &mut |elem| push(WorkspaceRenderElement::FullscreenPopup(elem.into())),
