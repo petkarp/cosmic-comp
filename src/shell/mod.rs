@@ -687,8 +687,8 @@ impl WorkspaceSet {
         if let Some((_, start)) = self.previously_active {
             match start {
                 WorkspaceDelta::Shortcut(st) => {
-                    if Instant::now().duration_since(st).as_millis() as f32
-                        >= ANIMATION_DURATION.as_millis() as f32
+                    if Instant::now().duration_since(st)
+                        >= crate::config::animations::duration(|a| a.workspace_ms)
                     {
                         self.previously_active = None;
                     }

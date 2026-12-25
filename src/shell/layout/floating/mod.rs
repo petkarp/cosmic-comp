@@ -55,8 +55,6 @@ use crate::{
 mod grabs;
 pub use self::grabs::*;
 
-pub const ANIMATION_DURATION: Duration = Duration::from_millis(180);
-pub const MINIMIZE_ANIMATION_DURATION: Duration = Duration::from_millis(380);
 const SHAKE_ANIMATION_DURATION: Duration = Duration::from_millis(320);
 const SHAKE_AMPLITUDE: f32 = 10.0;
 
@@ -111,9 +109,10 @@ impl Animation {
 
     fn duration(&self) -> Duration {
         match self {
-            Animation::Open { .. } | Animation::Tiled { .. } => ANIMATION_DURATION,
-            Animation::Minimize { .. } => MINIMIZE_ANIMATION_DURATION,
-            Animation::Unminimize { .. } => Duration::from_millis(340),
+            Animation::Open { .. } => crate::config::animations::duration(|a| a.window_open_ms),
+            Animation::Tiled { .. } => crate::config::animations::duration(|a| a.resize_ms),
+            Animation::Minimize { .. } => crate::config::animations::duration(|a| a.minimize_ms),
+            Animation::Unminimize { .. } => crate::config::animations::duration(|a| a.restore_ms),
             Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
         }
     }
@@ -128,6 +127,13 @@ impl Animation {
     }
 
     fn eased_progress(&self, frame_time: Instant) -> f32 {
+        if matches!(self, Animation::Open { .. }) {
+            return crate::config::animations::progress(
+                frame_time.saturating_duration_since(*self.start()),
+                self.duration(),
+                crate::config::animations::get().open_curve,
+            );
+        }
         ease(EaseInOutCubic, 0.0, 1.0, self.progress(frame_time))
     }
 
@@ -1675,7 +1681,7 @@ impl FloatingLayout {
                         alpha,
                     )
                 {
-                    push(CosmicMappedRenderElement::Genie(lamp));
+                    push(CosmicMappedRenderElement::TextureShader(lamp));
                     continue;
                 }
             }

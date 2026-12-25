@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Window motion. Retain the already-imported client textures, never pixels
 //! copied from the output (which could contain unrelated windows).
+pub(crate) mod edge;
 pub(crate) mod genie;
 mod motion;
 use crate::backend::render::{element::AsGlowRenderer, wayland::SurfaceRenderElement};
@@ -24,9 +25,6 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-
-const TILE_CLOSE: Duration = Duration::from_millis(180);
-const CLOSE: Duration = Duration::from_millis(140);
 
 pub(super) fn inset<C>(mut rect: Rectangle<i32, C>, progress: f32) -> Rectangle<i32, C> {
     let fraction = 0.03 * (1.0 - progress.clamp(0., 1.));
@@ -165,7 +163,13 @@ impl Snapshot {
         self.start.elapsed() < self.duration()
     }
     fn duration(&self) -> Duration {
-        if self.tiled { TILE_CLOSE } else { CLOSE }
+        crate::config::animations::duration(|a| {
+            if self.tiled {
+                a.window_close_ms
+            } else {
+                a.floating_close_ms
+            }
+        })
     }
     fn prepare(
         &self,

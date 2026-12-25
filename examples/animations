@@ -1,0 +1,19 @@
+// Save to reload in COSMIC v28. Times in milliseconds (1 to 2000).
+// Curves: Smooth, Linear, EaseInOut, Spring. Styles: Genie, Scale.
+(
+    window_open_ms: 110, // Tiled split fade is capped by resize_ms
+    open_curve: Smooth,
+    window_close_ms: 180,
+    floating_close_ms: 140,
+    resize_ms: 180,
+    close_reflow_ms: 260,
+    minimize_style: Genie,
+    minimize_ms: 380,
+    restore_ms: 340,
+    workspace_ms: 180, // Keyboard workspace switches
+    workspace_curve: EaseInOut,
+    focus_ms: 100,
+    live_resize: true, // Follow divider while waiting for client redraws
+    reduce_motion: false, // Minimal duration and Scale
+    battery_saver: false, // Manual 120 ms cap and Scale
+)

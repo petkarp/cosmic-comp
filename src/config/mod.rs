@@ -171,6 +171,8 @@ pub enum ColorFilter {
     Tritanopia = 4,
 }
 
+pub(crate) mod animations;
+
 impl Config {
     pub fn load(loop_handle: &LoopHandle<'_, State>, kiosk_mode: bool) -> Config {
         let config = cosmic_config::Config::new("com.system76.CosmicComp", 1).unwrap();
@@ -203,6 +205,8 @@ impl Config {
                 warn!(?err, "Failed to migrate cursor_hide_timeout to cursor_hide");
             }
         }
+
+        animations::set(cosmic_comp_config.animations);
 
         // Listen for updates to the toolkit config
         if let Ok(tk_config) = cosmic_config::Config::new("com.system76.CosmicTk", 1) {
@@ -811,6 +815,15 @@ pub fn change_modifier_state(
 fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut State) {
     for key in &keys {
         match key.as_str() {
+            "animations" => {
+                match config.get::<cosmic_comp_config::Animations>(key) {
+                    Ok(value) => {
+                        animations::set(value);
+                        state.common.config.cosmic_conf.animations = value;
+                    }
+                    Err(err) => warn!(?err, "Keeping previous animation settings"),
+                }
+            }
             "window_replacement" => {
                 let new = get_config::<cosmic_comp_config::WindowReplacement>(&config, key);
                 state.common.shell.write().workspaces.window_replacement = new.clone();

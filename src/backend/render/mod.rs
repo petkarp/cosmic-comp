@@ -407,6 +407,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
     }
 
     crate::shell::transition::genie::init(renderer);
+    crate::shell::transition::edge::init(renderer);
     let outline_shader = renderer.compile_custom_pixel_shader(
         OUTLINE_SHADER,
         &[

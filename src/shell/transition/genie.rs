@@ -9,13 +9,16 @@ struct Program(GlesTexProgram);
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("COSMIC_MINIMIZE_ANIMATION").as_deref() != Ok("scale"))
+    let a = crate::config::animations::get();
+    !a.reduce_motion
+        && !a.battery_saver
+        && a.minimize_style == cosmic_comp_config::MinimizeStyle::Genie
+        && *ENABLED
+            .get_or_init(|| std::env::var("COSMIC_MINIMIZE_ANIMATION").as_deref() != Ok("scale"))
 }
 
 pub(crate) fn init(renderer: &mut GlesRenderer) {
-    if !enabled() {
-        return;
-    }
+    // Compile once so the effect can be switched on at runtime.
     match renderer.compile_custom_texture_shader(
         include_str!("genie.frag"),
         &[
@@ -113,6 +116,9 @@ pub(crate) fn render<R: AsGlowRenderer>(
     output: &smithay::output::Output,
     opacity: f32,
 ) -> Option<TextureShaderElement> {
+    if !enabled() {
+        return None;
+    }
     let renderer = renderer.glow_renderer_mut();
     let program = renderer
         .egl_context()
@@ -126,7 +132,13 @@ pub(crate) fn render<R: AsGlowRenderer>(
         frame_time,
         phase,
         minimizing,
-        std::time::Duration::from_millis(if minimizing { 380 } else { 340 }),
+        crate::config::animations::duration(|a| {
+            if minimizing {
+                a.minimize_ms
+            } else {
+                a.restore_ms
+            }
+        }),
         true,
     );
     let shape = lamp(window, icon, t, (screen.w, screen.h))?;

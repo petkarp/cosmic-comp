@@ -78,6 +78,7 @@ pub enum DecorationPreference {
 #[version = 1]
 pub struct CosmicCompConfig {
     pub window_replacement: WindowReplacement,
+    pub animations: Animations,
     pub workspaces: workspace::WorkspaceConfig,
     pub pinned_workspaces: Vec<workspace::PinnedWorkspace>,
     pub input_default: input::InputConfig,
@@ -159,6 +160,7 @@ impl Default for CosmicCompConfig {
             accessibility_zoom: ZoomConfig::default(),
             appearance_settings: AppearanceConfig::default(),
             window_replacement: WindowReplacement::default(),
+            animations: Animations::default(),
             cursor_hide: CursorHideConfig::default(),
             cursor_shake_to_find: true,
             cursor_size: None,
@@ -504,5 +506,62 @@ impl WindowReplacement {
             })
             .map_or(self.default_ms, |rule| rule.delay_ms);
         Duration::from_millis(ms.min(2000))
+    }
+}
+
+/// Live compositor motion preferences, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Animations {
+    pub window_open_ms: u32,
+    pub window_close_ms: u32,
+    pub floating_close_ms: u32,
+    pub resize_ms: u32,
+    pub close_reflow_ms: u32,
+    pub minimize_ms: u32,
+    pub restore_ms: u32,
+    pub workspace_ms: u32,
+    pub focus_ms: u32,
+    pub open_curve: AnimationCurve,
+    pub workspace_curve: AnimationCurve,
+    pub minimize_style: MinimizeStyle,
+    pub reduce_motion: bool,
+    pub battery_saver: bool,
+    pub live_resize: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimationCurve {
+    Linear,
+    Smooth,
+    EaseInOut,
+    Spring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MinimizeStyle {
+    Genie,
+    Scale,
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        Self {
+            window_open_ms: 110,
+            window_close_ms: 180,
+            floating_close_ms: 140,
+            resize_ms: 180,
+            close_reflow_ms: 260,
+            minimize_ms: 380,
+            restore_ms: 340,
+            workspace_ms: 180,
+            focus_ms: 100,
+            open_curve: AnimationCurve::Smooth,
+            workspace_curve: AnimationCurve::EaseInOut,
+            minimize_style: MinimizeStyle::Genie,
+            reduce_motion: false,
+            battery_saver: false,
+            live_resize: true,
+        }
     }
 }

@@ -385,8 +385,8 @@ impl ResizeForkGrab {
                 let delta = match self.orientation {
                     Orientation::Vertical => delta.x,
                     Orientation::Horizontal => delta.y,
-                }
-                .round();
+                };
+                let previous_delta = self.accumulated_delta.round();
                 self.accumulated_delta += delta;
 
                 // check that we are still alive
@@ -400,7 +400,7 @@ impl ResizeForkGrab {
                     return true;
                 };
 
-                if self.accumulated_delta.round() as i32 == 0 {
+                if !force && self.accumulated_delta.round() == previous_delta {
                     return false;
                 }
 
@@ -448,8 +448,13 @@ impl ResizeForkGrab {
                             _ => true,
                         });
                 if should_configure {
-                    let blocker = TilingLayout::update_positions(&output, &mut tree, gaps);
-                    tiling_layer.queue.push_tree(tree, None, blocker);
+                    tiling_layer.configure_resize(tree);
+                } else {
+                    if crate::config::animations::get().live_resize {
+                        TilingLayout::layout_positions(&output, &mut tree, gaps, false);
+                        tiling_layer.queue.live_resize = true;
+                    }
+                    tiling_layer.queue.pending_resize = Some(tree);
                 }
             } else {
                 return true;

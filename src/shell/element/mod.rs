@@ -1166,7 +1166,7 @@ where
     GrabbedWindow(RescaleRenderElement<self::window::CosmicWindowRenderElement<R>>),
     FocusIndicator(crate::backend::render::hollow::HollowShaderElement),
     Overlay(PixelShaderElement),
-    Genie(smithay::backend::renderer::gles::element::TextureShaderElement),
+    TextureShader(smithay::backend::renderer::gles::element::TextureShaderElement),
     StackHoverIndicator(IcedRenderElement<R>),
     #[cfg(feature = "debug")]
     Egui(TextureRenderElement<GlesTexture>),
@@ -1190,7 +1190,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.id(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.id(),
             CosmicMappedRenderElement::Overlay(elem) => elem.id(),
-            CosmicMappedRenderElement::Genie(elem) => elem.id(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.id(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.id(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.id(),
@@ -1210,7 +1210,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.current_commit(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.current_commit(),
             CosmicMappedRenderElement::Overlay(elem) => elem.current_commit(),
-            CosmicMappedRenderElement::Genie(elem) => elem.current_commit(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.current_commit(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.current_commit(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.current_commit(),
@@ -1230,7 +1230,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.src(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.src(),
             CosmicMappedRenderElement::Overlay(elem) => elem.src(),
-            CosmicMappedRenderElement::Genie(elem) => elem.src(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.src(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.src(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.src(),
@@ -1250,7 +1250,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.geometry(scale),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.geometry(scale),
             CosmicMappedRenderElement::Overlay(elem) => elem.geometry(scale),
-            CosmicMappedRenderElement::Genie(elem) => elem.geometry(scale),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.geometry(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.geometry(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.geometry(scale),
@@ -1270,7 +1270,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.location(scale),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.location(scale),
             CosmicMappedRenderElement::Overlay(elem) => elem.location(scale),
-            CosmicMappedRenderElement::Genie(elem) => elem.location(scale),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.location(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.location(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.location(scale),
@@ -1290,7 +1290,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.transform(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.transform(),
             CosmicMappedRenderElement::Overlay(elem) => elem.transform(),
-            CosmicMappedRenderElement::Genie(elem) => elem.transform(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.transform(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.transform(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.transform(),
@@ -1314,7 +1314,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.damage_since(scale, commit),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.damage_since(scale, commit),
             CosmicMappedRenderElement::Overlay(elem) => elem.damage_since(scale, commit),
-            CosmicMappedRenderElement::Genie(elem) => elem.damage_since(scale, commit),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.damage_since(scale, commit),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => {
                 elem.damage_since(scale, commit)
             }
@@ -1336,7 +1336,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.opaque_regions(scale),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.opaque_regions(scale),
             CosmicMappedRenderElement::Overlay(elem) => elem.opaque_regions(scale),
-            CosmicMappedRenderElement::Genie(elem) => elem.opaque_regions(scale),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.opaque_regions(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.opaque_regions(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.opaque_regions(scale),
@@ -1356,7 +1356,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.alpha(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.alpha(),
             CosmicMappedRenderElement::Overlay(elem) => elem.alpha(),
-            CosmicMappedRenderElement::Genie(elem) => elem.alpha(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.alpha(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.alpha(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.alpha(),
@@ -1376,7 +1376,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.kind(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.kind(),
             CosmicMappedRenderElement::Overlay(elem) => elem.kind(),
-            CosmicMappedRenderElement::Genie(elem) => elem.kind(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.kind(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.kind(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.kind(),
@@ -1396,7 +1396,7 @@ where
             CosmicMappedRenderElement::GrabbedWindow(elem) => elem.is_framebuffer_effect(),
             CosmicMappedRenderElement::FocusIndicator(elem) => elem.is_framebuffer_effect(),
             CosmicMappedRenderElement::Overlay(elem) => elem.is_framebuffer_effect(),
-            CosmicMappedRenderElement::Genie(elem) => elem.is_framebuffer_effect(),
+            CosmicMappedRenderElement::TextureShader(elem) => elem.is_framebuffer_effect(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.is_framebuffer_effect(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.is_framebuffer_effect(),
@@ -1473,7 +1473,7 @@ where
                 cache,
             )
             .map_err(R::from_gles_error),
-            CosmicMappedRenderElement::Genie(elem) => RenderElement::<GlowRenderer>::draw(
+            CosmicMappedRenderElement::TextureShader(elem) => RenderElement::<GlowRenderer>::draw(
                 elem,
                 R::glow_frame_mut(frame),
                 src,
@@ -1522,7 +1522,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
             }
-            CosmicMappedRenderElement::Genie(elem) => {
+            CosmicMappedRenderElement::TextureShader(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
             }
             CosmicMappedRenderElement::StackHoverIndicator(elem) => {
@@ -1598,7 +1598,7 @@ where
                 )
                 .map_err(R::from_gles_error)
             }
-            CosmicMappedRenderElement::Genie(elem) => {
+            CosmicMappedRenderElement::TextureShader(elem) => {
                 RenderElement::<GlowRenderer>::capture_framebuffer(
                     elem,
                     R::glow_frame_mut(frame),

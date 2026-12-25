@@ -82,9 +82,27 @@ pub use self::grabs::*;
 
 const CLOSE_REFLOW: Duration = Duration::from_millis(260);
 
+use crate::config::animations as motion;
+
+// The queue's nominal durations also identify transition types. Keep those
+// tags stable even when two effects are configured to take the same time.
+fn playback_duration(kind: Duration) -> Duration {
+    match kind {
+        ANIMATION_DURATION => motion::duration(|a| a.resize_ms),
+        MINIMIZE_ANIMATION_DURATION => motion::duration(|a| a.minimize_ms),
+        RESTORE_DURATION => motion::duration(|a| a.restore_ms),
+        CLOSE_REFLOW => motion::duration(|a| a.close_reflow_ms),
+        DRAG_REFLOW => motion::duration(|_| 155),
+        _ => kind,
+    }
+}
+
 fn split_fade(elapsed: Duration) -> f32 {
-    let t = (elapsed.as_secs_f32() / 0.110).min(1.);
-    t * t * (3. - 2. * t)
+    motion::progress(
+        elapsed,
+        motion::duration(|a| a.window_open_ms.min(a.resize_ms)),
+        motion::get().open_curve,
+    )
 }
 
 #[test]
@@ -102,7 +120,7 @@ fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
     if duration.is_zero() {
         return 1.;
     }
-    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
+    let t = (elapsed.as_secs_f32() / playback_duration(duration).as_secs_f32()).min(1.);
     if matches!(duration, MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION) {
         return t;
     }
@@ -207,6 +225,9 @@ struct TreeQueue {
     // removed split is retained, and any subsequent layout edit invalidates it.
     // Only the tiles that shrink on a new split need their previous buffers.
     split: Vec<SplitPreview>,
+    // At most one unsent drag position. Protocol blockers stay on real trees.
+    pending_resize: Option<Tree<Data>>,
+    live_resize: bool,
     pending_drop: Option<(Instant, TargetZone)>,
     vacancy: Option<(Instant, RestoreTilingState)>,
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
@@ -224,6 +245,8 @@ impl TreeQueue {
         duration: impl Into<Option<Duration>>,
         blocker: Option<TilingBlocker>,
     ) {
+        self.pending_resize = None;
+        self.live_resize = false;
         self.split.clear();
         self.pending_drop = None;
         self.vacancy = None;
@@ -462,6 +485,8 @@ impl TilingLayout {
             focus_fade: Default::default(),
             queue: TreeQueue {
                 split: Vec::new(),
+                pending_resize: None,
+                live_resize: false,
                 pending_drop: None,
                 vacancy: None,
                 trees: {
@@ -2616,6 +2641,27 @@ impl TilingLayout {
             .min()
     }
 
+    fn configure_resize(&mut self, mut tree: Tree<Data>) {
+        let blocker = Self::update_positions(&self.output, &mut tree, self.gaps());
+        self.queue.push_tree(tree, None, blocker);
+        self.queue.live_resize = motion::get().live_resize;
+    }
+
+    // Render the pointer's layout without waiting on the slowest client. The
+    // configure queue remains authoritative for acknowledgements and commits.
+    fn resize_preview(&self) -> Option<&Tree<Data>> {
+        if self.queue.live_resize && self.queue.trees.iter().skip(1).all(|(_, d, _)| d.is_zero()) {
+            Some(
+                self.queue
+                    .pending_resize
+                    .as_ref()
+                    .unwrap_or_else(|| self.tree()),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
         if self.can_preview_drop()
             && let Some((deadline, _)) = &self.queue.pending_drop
@@ -2632,6 +2678,12 @@ impl TilingLayout {
             .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
         {
             self.finish_vacancy();
+        }
+        if self.queue.pending_resize.is_some()
+            && self.queue.trees.len() == 1
+            && let Some(tree) = self.queue.pending_resize.take()
+        {
+            self.configure_resize(tree);
         }
         let mut ready_trees = 0;
         for (_, _, blocker) in self.queue.trees.iter().skip(1) {
@@ -2691,13 +2743,14 @@ impl TilingLayout {
                 && ready_trees == 2
                 && trees[2].1 == DRAG_REFLOW
                 && self.last_overview_hover.is_some();
-            let redirect = elapsed < duration
+            let actual = playback_duration(duration);
+            let redirect = elapsed < actual
                 && ready_trees > 1
                 && trees.iter().skip(1).take(ready_trees).all(|(_, d, b)| {
                     (reverse || drag_redirect || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
                         && b.as_ref().is_none_or(|b| b.is_processed())
                 });
-            if elapsed >= duration || redirect {
+            if elapsed >= actual || redirect {
                 if duration == DRAG_REFLOW {
                     let mut samples = self.queue.drag_samples.lock().unwrap();
                     self.queue.origins.clear();
@@ -2708,7 +2761,7 @@ impl TilingLayout {
                 } else if redirect {
                     let frame = spring::Frame {
                         drag_samples: None,
-                        spring: spring::Spring::new(elapsed, duration),
+                        spring: spring::Spring::new(elapsed, actual),
                         origins: &self.queue.origins,
                     };
                     self.queue.origins =
@@ -2761,6 +2814,15 @@ impl TilingLayout {
             None
         };
 
+        // A final pointer sample can arrive while a configure is outstanding.
+        // Submit it as soon as the previous layout retires, even at rest.
+        if self.queue.trees.len() == 1 {
+            if let Some(tree) = self.queue.pending_resize.take() {
+                self.configure_resize(tree);
+            } else {
+                self.queue.live_resize = false;
+            }
+        }
         // start
         if ready_trees > 0 {
             let (_, duration, _) = self.queue.trees.get_mut(1).unwrap();
@@ -3334,6 +3396,15 @@ impl TilingLayout {
         tree: &mut Tree<Data>,
         gaps: (i32, i32),
     ) -> Option<TilingBlocker> {
+        Self::layout_positions(output, tree, gaps, true)
+    }
+
+    fn layout_positions(
+        output: &Output,
+        tree: &mut Tree<Data>,
+        gaps: (i32, i32),
+        configure: bool,
+    ) -> Option<TilingBlocker> {
         if let Some(root_id) = tree.root_node_id() {
             let mut configures = Vec::new();
 
@@ -3451,7 +3522,9 @@ impl TilingLayout {
                             }
                         },
                         Data::Mapped { mapped, .. } => {
-                            if !(mapped.is_fullscreen(true) || mapped.is_maximized(true)) {
+                            if configure
+                                && !(mapped.is_fullscreen(true) || mapped.is_maximized(true))
+                            {
                                 mapped.set_tiled(true);
                                 let internal_geometry = geo.to_global(output);
                                 mapped.set_geometry(internal_geometry);
@@ -4255,16 +4328,25 @@ impl TilingLayout {
             .is_some()
             .then(|| &self.queue.trees.front().unwrap().0);
 
-        let elapsed = self.queue.animation_start.map_or(*duration, |start| {
-            frame_time.saturating_duration_since(start)
-        });
+        let preview = self
+            .resize_preview()
+            .filter(|_| matches!(overview.0, OverviewMode::None));
+        let (target_tree, reference_tree, duration) = match preview {
+            Some(tree) => (tree, None, &Duration::ZERO),
+            None => (target_tree, reference_tree, duration),
+        };
+        let actual = playback_duration(*duration);
+        let elapsed = self
+            .queue
+            .animation_start
+            .map_or(actual, |start| frame_time.saturating_duration_since(start));
         let percentage = layout_progress(elapsed, *duration);
         let drag = *duration == DRAG_REFLOW
             && matches!(
                 overview.0.active_trigger(),
                 Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
             );
-        let reflow = (elapsed < *duration
+        let reflow = (elapsed < actual
             && (drag
                 || (matches!(
                     *duration,
@@ -4274,7 +4356,7 @@ impl TilingLayout {
                         | RESTORE_DURATION
                 ) && matches!(overview.0, OverviewMode::None))))
         .then(|| spring::Frame {
-            spring: spring::Spring::new(elapsed, *duration),
+            spring: spring::Spring::new(elapsed, actual),
             origins: &self.queue.origins,
             drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
         });
@@ -4361,6 +4443,7 @@ impl TilingLayout {
         // all alive windows
         render_new_tree_windows(
             &self.queue.split,
+            preview.is_some(),
             elapsed,
             &self.focus_fade,
             frame_time,
@@ -4437,16 +4520,25 @@ impl TilingLayout {
             .is_some()
             .then(|| &self.queue.trees.front().unwrap().0);
 
-        let elapsed = self.queue.animation_start.map_or(*duration, |start| {
-            frame_time.saturating_duration_since(start)
-        });
+        let preview = self
+            .resize_preview()
+            .filter(|_| matches!(overview.0, OverviewMode::None));
+        let (target_tree, reference_tree, duration) = match preview {
+            Some(tree) => (tree, None, &Duration::ZERO),
+            None => (target_tree, reference_tree, duration),
+        };
+        let actual = playback_duration(*duration);
+        let elapsed = self
+            .queue
+            .animation_start
+            .map_or(actual, |start| frame_time.saturating_duration_since(start));
         let percentage = layout_progress(elapsed, *duration);
         let drag = *duration == DRAG_REFLOW
             && matches!(
                 overview.0.active_trigger(),
                 Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
             );
-        let reflow = (elapsed < *duration
+        let reflow = (elapsed < actual
             && (drag
                 || (matches!(
                     *duration,
@@ -4456,7 +4548,7 @@ impl TilingLayout {
                         | RESTORE_DURATION
                 ) && matches!(overview.0, OverviewMode::None))))
         .then(|| spring::Frame {
-            spring: spring::Spring::new(elapsed, *duration),
+            spring: spring::Spring::new(elapsed, actual),
             origins: &self.queue.origins,
             drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
         });
@@ -5319,7 +5411,7 @@ fn render_old_tree_windows<R>(
                     renderer, mapped, window, icon, percentage, true, frame_time, output, 1.,
                 )
             {
-                push(CosmicMappedRenderElement::Genie(lamp));
+                push(CosmicMappedRenderElement::TextureShader(lamp));
                 return;
             }
             let is_minimizing = flight.is_some();
@@ -5592,13 +5684,15 @@ impl<T: Clone + Eq> FocusFade<T> {
     fn running(&self, now: Instant) -> bool {
         // Bound redraws even if the workspace was hidden during the fade.
         self.previous.as_ref().is_some_and(|(_, start, _)| {
-            now.saturating_duration_since(*start) < Duration::from_millis(150)
+            now.saturating_duration_since(*start) < motion::duration(|a| a.focus_ms)
         })
     }
 
     fn sample(&mut self, next: Option<T>, now: Instant) -> (Option<T>, f32) {
         let residual = self.previous.as_ref().map_or(0., |(_, start, initial)| {
-            let t = (now.saturating_duration_since(*start).as_secs_f32() / 0.1).min(1.);
+            let t = (now.saturating_duration_since(*start).as_secs_f32()
+                / motion::duration(|a| a.focus_ms).as_secs_f32())
+            .min(1.);
             initial * (1. - t * t * (3. - 2. * t))
         });
         if next != self.current {
@@ -5638,6 +5732,7 @@ fn focus_reversal_keeps_brightness_and_stops() {
 
 fn render_new_tree_windows<R>(
     split: &[SplitPreview],
+    live_resize: bool,
     elapsed: Duration,
     focus_fade: &std::sync::Mutex<FocusFade<NodeId>>,
     frame_time: Instant,
@@ -5867,7 +5962,7 @@ fn render_new_tree_windows<R>(
                     1.,
                 )
             {
-                push(CosmicMappedRenderElement::Genie(lamp));
+                push(CosmicMappedRenderElement::TextureShader(lamp));
                 return;
             }
             let alpha = if !split.is_empty()
@@ -6093,7 +6188,7 @@ fn render_new_tree_windows<R>(
                     },
                 );
 
-                if motion == TileMotion::Reflow
+                if (live_resize || motion == TileMotion::Reflow)
                     && !is_overview
                     && !split.iter().any(|item| &item.window == mapped)
                 {
@@ -6102,6 +6197,20 @@ fn render_new_tree_windows<R>(
                         let (r, g, b, _) = theme.bg_color().into_components();
                         for (usage, edge) in resize_edges(geo, client) {
                             if !edge.size.is_empty() {
+                                if live_resize
+                                    && let Some(fill) = crate::shell::transition::edge::render(
+                                        renderer.glow_renderer_mut(),
+                                        mapped,
+                                        edge,
+                                        usage == Usage::ResizeRight,
+                                        output_scale,
+                                        alpha,
+                                    )
+                                {
+                                    lower_elements
+                                        .push(CosmicMappedRenderElement::TextureShader(fill));
+                                    continue;
+                                }
                                 lower_elements.push(CosmicMappedRenderElement::Overlay(
                                     BackdropShader::element(
                                         renderer,

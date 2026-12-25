@@ -1,7 +1,6 @@
 use std::{ops::ControlFlow, time::Instant};
 
 use cosmic_comp_config::workspace::WorkspaceLayout;
-use keyframe::{ease, functions::EaseInOutCubic};
 use smithay::{
     desktop::{LayerSurface, PopupKind, PopupManager, layer_map_for_output},
     output::{Output, OutputNoMode},
@@ -13,9 +12,8 @@ use smithay::{
 use crate::{
     backend::render::ElementFilter,
     shell::{
-        SeatExt, Shell, Workspace, WorkspaceDelta,
-        focus::target::KeyboardFocusTarget,
-        layout::{floating::FloatingLayout, tiling::ANIMATION_DURATION},
+        SeatExt, Shell, Workspace, WorkspaceDelta, focus::target::KeyboardFocusTarget,
+        layout::floating::FloatingLayout,
     },
     utils::{
         geometry::*,
@@ -243,12 +241,10 @@ fn render_input_order_internal<R: 'static>(
             let (forward, percentage) = match start {
                 WorkspaceDelta::Shortcut(st) => (
                     *previous_idx < current.1,
-                    ease(
-                        EaseInOutCubic,
-                        0.0,
-                        1.0,
-                        Instant::now().duration_since(*st).as_millis() as f32
-                            / ANIMATION_DURATION.as_millis() as f32,
+                    crate::config::animations::progress(
+                        Instant::now().duration_since(*st),
+                        crate::config::animations::duration(|a| a.workspace_ms),
+                        crate::config::animations::get().workspace_curve,
                     ),
                 ),
                 WorkspaceDelta::Gesture {

@@ -1,6 +1,37 @@
 # cosmic-comp
 Compositor for the COSMIC desktop environment
 
+## Live animation settings
+
+Copy [the editable example](examples/animations) to
+`~/.config/cosmic/com.system76.CosmicComp/v1/animations` (or use your
+`XDG_CONFIG_HOME`). Save the file to reload. Use `()` to restore defaults.
+Missing fields use defaults. An invalid edit keeps the last working settings.
+
+For example, to speed up opening and switch to a simpler minimize effect, use
+
+```ron
+(window_open_ms: 85, open_curve: Smooth, minimize_style: Scale)
+```
+
+- Durations are in milliseconds and clamped to 1–2000. The tiled split
+  fade ends by the resize deadline. `resize_ms` controls animated layout
+  changes. Pointer resizing follows the divider directly.
+- `open_curve` and `workspace_curve` accept `Smooth`, `EaseInOut`,
+  `Spring` and `Linear`. Workspace settings apply to keyboard switches.
+  Workspace Grid and touchpad gestures have separate motion controls.
+- `live_resize` previews tiled dividers while clients redraw. Existing
+  content is clipped at native size. The GPU samples three points near the
+  window edge to fill uncovered pixels. Complex surfaces use the desktop
+  theme color. Both fills are temporary
+  until the app supplies its larger buffer. Set this to `false`
+  to wait for the client before moving the divider.
+- `reduce_motion` sets the configurable durations to 1 ms.
+  `battery_saver` manually caps them at 120 ms. Both select Scale and
+  leave the system power profile unchanged.
+- The separate [window replacement](#tiled-window-replacement) setting
+  controls the delay before a closing tile starts to expand its neighbors.
+
 ## Minimize animation
 
 This build uses a Genie effect for tiled and floating windows. Minimize
@@ -8,9 +39,9 @@ takes 380 ms and restore takes 340 ms. The window bends toward the
 rectangle reported by the dock on its display, or toward the bottom
 center if no rectangle is available. Maximizing is a separate action.
 
-To use the scale effect, set `COSMIC_MINIMIZE_ANIMATION=scale` in the
-compositor's launch environment before logging in. Unset it to restore
-Genie. Changes take effect when the compositor starts.
+For a startup override that forces the scale effect, set `COSMIC_MINIMIZE_ANIMATION=scale` in the
+compositor's launch environment before logging in. Unset it to use the editable
+setting. Environment changes take effect when the compositor starts.
 
 The effect uses a snapshot of the window's own surfaces. Windows without
 a compatible preview, including tab stacks, use the scale animation.
