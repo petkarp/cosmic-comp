@@ -1,0 +1,207 @@
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -181,6 +181,9 @@
+ #[derive(Default)]
+ struct BlurScratch(Cell<[Option<GlesTexture>; 2]>);
+
++#[derive(Default)]
++struct PanelScratch(Cell<Option<GlesTexture>>);
++
+ fn scratch_slot<T>(slots: &mut [Option<T>; 2], matches: impl Fn(&T) -> bool) -> Option<T> {
+     slots
+         .iter_mut()
+@@ -519,13 +522,40 @@
+                 .create_buffer(Fourcc::Abgr8888, tex_size)
+                 .map_err(R::from_gles_error)?,
+         };
++        let plan = cache
++            .get_or_insert(smithay::backend::renderer::damage::HorizontalEffectDamage::default);
++        let strip = plan.take();
++        // Keep the previous final texture untouched until the last pass.
++        let mut capture = if strip.is_some() {
++            let spare = renderer
++                .as_ref()
++                .egl_context()
++                .user_data()
++                .get::<PanelScratch>()
++                .and_then(|s| s.0.take());
++            match spare.filter(|t| t.size() == tex_size) {
++                Some(t) => t,
++                None => renderer
++                    .as_mut()
++                    .create_buffer(Fourcc::Abgr8888, tex_size)
++                    .map_err(R::from_gles_error)?,
++            }
++        } else {
++            texture.clone()
++        };
+         std::mem::drop(renderer);
+
+-        let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
++        let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut capture)
+             .map_err(R::from_gles_error)?;
+         gles_frame.wait(&sync).map_err(R::from_gles_error)?;
+
+-        let mut textures = [&mut texture, &mut off_texture];
++        let mut textures = [&mut capture, &mut off_texture];
++        let scale = src.size.w / f64::from(dst.size.w);
++        let partial = strip.map(|r| {
++            let x = src.loc.x + f64::from(r.loc.x - dst.loc.x) * scale;
++            let end = x + f64::from(r.size.w) * scale;
++            (&mut texture, x.floor() as i32 - 2, end.ceil() as i32 + 2)
++        });
+         render_blur(
+             gles_frame.renderer().as_mut(),
+             &self.scaling_shaders,
+@@ -533,10 +563,30 @@
+             self.offset,
+             self.passes,
+             self.filter_inset,
++            partial,
+         )
+         .map_err(R::from_gles_error)?;
+         let data = gles_frame.egl_context().user_data();
+         data.get_or_insert(BlurScratch::default).put(off_texture);
++        if strip.is_some() {
++            data.get_or_insert(PanelScratch::default)
++                .0
++                .set(Some(capture));
++        }
++        // Three down/up passes at offsets <= 8 reach at most
++        // 5*(1+2+4) + 9*(2+4+8) texels including bilinear taps.
++        // Allow extra for odd sizes and capture/composite rounding.
++        if matches!(transform, Transform::Normal | Transform::Flipped180)
++            && (1..=3).contains(&self.passes)
++            && self.offset <= 8.0
++            && scale >= 0.49
++            && tex_size.w >= 512
++            && dst.size.w > 900
++            && dst.size.h < dst.size.w / 3
++            && i64::from(tex_size.w) * i64::from(tex_size.h) <= 1_048_576
++        {
++            plan.arm(400);
++        }
+
+         if let Some(started) = started {
+             let elapsed_ns = started.elapsed().as_nanos() as u64;
+@@ -563,6 +613,7 @@
+             .to_logical(1., Transform::Normal, &Size::default());
+         let scale = dst.size.to_f64() / src_log.size;
+
++        let mut coverage = None;
+         let damage = self
+             .region
+             .iter()
+@@ -571,6 +622,7 @@
+                 rect.loc -= src_log.loc;
+                 Some(rect.to_physical_precise_round(scale))
+             })
++            .inspect(|rect| coverage = Some(*rect))
+             .flat_map(|rect| damage.iter().flat_map(move |r| r.intersection(rect)))
+             .collect::<Vec<_>>();
+         let cache = cache.expect("Framebuffer element without cache?");
+@@ -582,17 +634,53 @@
+         if let Some(tex) = texture_ref.as_ref() {
+             BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame))
+                 .override_default_tex_program(self.render_shader.clone(), self.uniforms.clone());
+-            frame.render_texture_from_to(
++            // The noise shader hashes interpolated UVs. Keep the same quad
++            // as a full redraw so rounding cannot change the noise pattern.
++            let clip = match (coverage, damage.as_slice()) {
++                (Some(full), [part])
++                    if self.region.len() == 1
++                        && matches!(
++                            frame.transformation(),
++                            Transform::Normal | Transform::Flipped180
++                        )
++                        && full.size.h == part.size.h
++                        && full.size.w != part.size.w =>
++                {
++                    let gl_frame = BorrowMut::<GlesFrame>::borrow_mut(
++                        <R as AsGlowRenderer>::glow_frame_mut(frame),
++                    );
++                    let size = gl_frame.output_size();
++                    gl_frame
++                        .with_context(|gl| unsafe {
++                            gl.Scissor(dst.loc.x + part.loc.x, 0, part.size.w, size.h);
++                        })
++                        .map_err(R::from_gles_error)?;
++                    Some((full, size))
++                }
++                _ => None,
++            };
++            let result = frame.render_texture_from_to(
+                 tex,
+                 src,
+                 dst,
+-                &damage,
++                clip.as_ref()
++                    .map(|(full, _)| std::slice::from_ref(full))
++                    .unwrap_or(&damage),
+                 opaque_regions,
+                 Transform::Normal,
+                 1.0,
+-            )?;
+-            BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame))
+-                .clear_tex_program_override();
++            );
++            let gl_frame =
++                BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame));
++            gl_frame.clear_tex_program_override();
++            if let Some((_, size)) = clip {
++                gl_frame
++                    .with_context(|gl| unsafe {
++                        gl.Scissor(0, 0, size.w, size.h);
++                    })
++                    .map_err(R::from_gles_error)?;
++            }
++            result?;
+         }
+         Ok(())
+     }
+@@ -754,6 +842,7 @@
+     offset: f64,
+     passes: usize,
+     filter_inset: i32,
++    mut partial: Option<(&mut GlesTexture, i32, i32)>,
+ ) -> Result<(), GlesError> {
+     // Every pass uses this same GLES context. finish() still records Smithay's
+     // texture fences. The next pass samples the preceding write in command
+@@ -764,7 +853,12 @@
+         let next = if down { level + 1 } else { level - 1 };
+         let tex_size = textures[0].size();
+         let [src_tex, target_tex] = textures;
+-        let mut fb = renderer.bind(*target_tex)?;
++        let final_pass = step + 1 == 2 * passes;
++        let (target, left, right) = match partial.as_mut() {
++            Some((tex, x0, x1)) if final_pass => (&mut **tex, *x0, *x1),
++            _ => (&mut **target_tex, 0, tex_size.w),
++        };
++        let mut fb = renderer.bind(target)?;
+         let adjusted_tex_size = tex_size.downscale(1 << level);
+         let target_tex_size = tex_size
+             .downscale(1 << next)
+@@ -799,13 +893,20 @@
+         } else {
+             upsample_inset(filter_inset, next, offset)
+         };
+-        let restrict = inset > 0 && 2 * inset < target_tex_size.w.min(target_tex_size.h);
++        let inset = if 2 * inset < target_tex_size.w.min(target_tex_size.h) {
++            inset
++        } else {
++            0
++        };
++        let start = left.max(inset);
++        let end = right.min(target_tex_size.w - inset);
++        let restrict = inset > 0 || start > 0 || end < target_tex_size.w;
+         frame.with_context(|gl| unsafe {
+             if restrict {
+                 gl.Scissor(
++                    start,
+                     inset,
+-                    inset,
+-                    target_tex_size.w - 2 * inset,
++                    (end - start).max(0),
+                     target_tex_size.h - 2 * inset,
+                 );
+             }

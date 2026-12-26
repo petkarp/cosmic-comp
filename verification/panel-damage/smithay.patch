@@ -1,0 +1,111 @@
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -719,6 +719,31 @@
+                     .skip(damage_index)
+                     .any(|d| d.overlaps(intersection))
+             {
++                let mut intersection = intersection;
++                if let Some(plan) = self
++                    .last_state
++                    .effects_cache
++                    .get(element.id())
++                    .and_then(|cache| cache.get::<HorizontalEffectDamage>())
++                {
++                    let stable = !force_effect_redraw
++                        && !element_state.needs_capture
++                        && with_states.is_none()
++                        && age > 0
++                        && age <= self.last_state.old_damage.len()
++                        && self.last_state.elements.get(element.id()).is_some_and(|s| {
++                            s.last_instances.len() == 1 && s.last_commit == element.current_commit()
++                        });
++                    let changed = if stable {
++                        self.damage[damage_index..]
++                            .iter()
++                            .filter_map(|r| r.intersection(intersection))
++                            .reduce(|a, b| a.merge(b))
++                    } else {
++                        None
++                    };
++                    intersection = plan.plan(intersection, changed);
++                }
+                 element_state.needs_capture = true;
+                 self.damage.push(intersection);
+                 // also drop all opaque regions on top, so they don't block re-drawing below the blur element
+@@ -972,3 +997,76 @@
+         }
+     }
+ }
++
++/// Opt-in for effects that preserve their previous output outside the requested
++/// horizontal strip. The renderer must register again after each capture.
++#[derive(Debug, Default)]
++pub struct HorizontalEffectDamage {
++    radius: std::cell::Cell<i32>,
++    strip: std::cell::Cell<Option<Rectangle<i32, Physical>>>,
++}
++
++impl HorizontalEffectDamage {
++    /// Maximum filter footprint in output pixels, including resampling.
++    pub fn arm(&self, radius: i32) {
++        self.radius.set(radius);
++    }
++
++    /// Consume the capture request. None requires a full update.
++    pub fn take(&self) -> Option<Rectangle<i32, Physical>> {
++        self.radius.set(0);
++        self.strip.take()
++    }
++
++    fn plan(
++        &self,
++        bounds: Rectangle<i32, Physical>,
++        changed: Option<Rectangle<i32, Physical>>,
++    ) -> Rectangle<i32, Physical> {
++        self.strip.set(None);
++        let radius = self.radius.replace(0);
++        let Some(d) = changed.filter(|_| radius > 0) else {
++            return bounds;
++        };
++        let expand = |r: Rectangle<i32, Physical>| {
++            let left = r.loc.x.saturating_sub(radius).max(bounds.loc.x);
++            let right = (r.loc.x + r.size.w)
++                .saturating_add(radius)
++                .min(bounds.loc.x + bounds.size.w);
++            Rectangle::new((left, bounds.loc.y).into(), (right - left, bounds.size.h).into())
++        };
++        // Refresh every affected output pixel, and redraw its input halo too.
++        let output = expand(d);
++        let input = expand(output);
++        if input != bounds {
++            self.strip.set(Some(output));
++        }
++        input
++    }
++}
++
++#[test]
++fn horizontal_effect_requires_a_fresh_cache_and_two_halos() {
++    let rect = |x, w| Rectangle::new((x, 0).into(), (w, 190).into());
++    let bounds = rect(0, 1920);
++    let plan = HorizontalEffectDamage::default();
++    let changed = Some(rect(16, 44));
++    assert_eq!(plan.plan(bounds, changed), bounds);
++    plan.arm(400);
++    assert_eq!(plan.plan(bounds, changed), rect(0, 860));
++    assert_eq!(plan.take(), Some(rect(0, 460)));
++    assert_eq!(plan.take(), None);
++    assert_eq!(plan.plan(bounds, changed), bounds);
++    plan.arm(400);
++    assert_eq!(plan.plan(bounds, Some(rect(900, 40))), rect(100, 1640));
++    assert_eq!(plan.take(), Some(rect(500, 840)));
++    plan.arm(400);
++    assert_eq!(plan.plan(bounds, Some(rect(1880, 40))), rect(1080, 840));
++    assert_eq!(plan.take(), Some(rect(1480, 440)));
++    plan.arm(400);
++    assert_eq!(plan.plan(bounds, None), bounds);
++    assert_eq!(plan.take(), None);
++    plan.arm(400);
++    assert_eq!(plan.plan(bounds, Some(bounds)), bounds);
++    assert_eq!(plan.take(), None);
++}
