@@ -17,7 +17,10 @@ def battery(path=Path('/sys/class/power_supply/BAT0')):
     power = read(path/'power_now') if status == 'Discharging' else None
     remaining = read(path/'energy_now')
     full = read(path/'energy_full')
-    return dict(status=status, battery_W=abs(power)/1e6 if power else None,
+    design = read(path/'energy_full_design')
+    return dict(health_pct=100*full/design if full and design else None,
+                design_Wh=design/1e6 if design else None,
+                cycles=read(path/'cycle_count'), status=status, battery_W=abs(power)/1e6 if power else None,
                 remaining_Wh=remaining/1e6 if remaining is not None else None,
                 full_Wh=full/1e6 if full else None)
 

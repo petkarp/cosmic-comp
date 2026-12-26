@@ -158,7 +158,8 @@ physical keyboard, mouse and panel delays are outside the measurement.
 ## Hardware plane experiment
 
 Launch COSMIC with `COSMIC_FULLSCREEN_OVERLAYS=1` to allow extra overlay
-tests on layered fullscreen frames when local rendering, fixed refresh and
+tests on fullscreen frames, including a single video surface, when local
+rendering, fixed refresh and
 frame budget permit. Animations, pending capture, filtering and mirroring
 keep the fullscreen skip rule. The device's existing scanout restrictions
 still apply. Unset the variable to keep the default fullscreen policy.
@@ -175,3 +176,86 @@ Each trace stops after 36,000 recorded presentations. The counts distinguish
 direct primary buffers, permission to try overlays and actual overlay use.
 A frame can use both primary and overlay planes. Postprocessed frames are
 excluded because their primary buffer can contain a composited image.
+
+The fullscreen-single line is a subset of fullscreen presentations with
+exactly one render element. A visible cursor can add another element.
+Primary scanout is tried first. If it is unavailable, an eligible video
+buffer can use an overlay without changing the primary plane format.
+The neither count means both direct primary and overlay counts were zero.
+These counters do not measure energy consumption.
+
+### Component and process energy
+
+Enable watts to see available Intel core, uncore and DRAM counters. A dash
+means no valid interval. The domains can overlap, so avoid adding them.
+The process table ranks five current-user processes by estimated core watts.
+Each interval allocates measured core energy by process CPU ticks divided by
+system user, nice and system ticks. The denominator is at least the observed
+tick sum. Frequency, idle power and short-lived processes can skew the result.
+Session Wh accumulates per running PID and start time. GPU activity and RAM
+are excluded from process estimates. CSV includes component watts only
+alongside its existing metrics.
+
+Select **Save 7 days of power and app names** during an authorized session
+to record minute totals in `$XDG_STATE_HOME/cosmic-performance/power.sqlite`
+(default `~/.local/state/cosmic-performance/power.sqlite`). Saving starts off
+each session. **Last 7 days** shows saved component averages and totals and
+the ten highest estimated app totals. App names group all observed processes
+by kernel name, which can be truncated or shared. No arguments or PIDs are
+saved. Writes occur at minute changes and on stop. An abrupt exit can lose
+the current minute. Older rows are pruned on database use. With saving off,
+delete the database file to clear all history.
+
+**Last 7 days** also graphs the last hour, day or week of saved samples.
+Bars are average watts weighted by recorded seconds. Blank periods have no
+observations. Battery health is full capacity divided by design capacity,
+sampled once per recorded minute. It is separate from the current charge.
+Older logs have no health readings. Intel graphics uncore (PP1) appears as
+GPU (PP1). It shares the existing Uncore history and CSV uncore_W field,
+overlaps package power and does not measure the display or individual apps.
+
+### Which apps coincide with large redraws?
+
+During a KMS tracing login, leave the FPS probe off and run from this directory
+
+```sh
+python3 redraws.py --seconds 20 "$XDG_RUNTIME_DIR"/cosmic-kms-$(pgrep -u "$UID" -xo cosmic-comp)-*.csv
+```
+
+This short diagnostic polls Xe render cycles for current-user clients present
+at startup. It groups desktop presentations by apps with activity observed
+from 20 ms before to 8 ms after compositor render start. The latter allowance
+accounts for polling delay. Results are timing correlations across all displays.
+CPU-only clients and short-lived clients can be missed. Nearby activity can
+be unrelated, and an app may appear alongside another active client. Damage
+is the sum of reported primary rectangles, which can overlap. It does not
+measure unique pixels, application commits, GPU time or energy. A zero count
+may indicate an exhausted or inactive trace. Polling adds CPU overhead, so
+run power benchmarks separately.
+
+### Compositor commit attribution (v39)
+
+With both `COSMIC_KMS_TRACE=1` and `COSMIC_KMS_SOURCES=1`, private KMS
+CSVs in the runtime directory include numeric Wayland peer PIDs and commit
+counts. The recorder tracks eight peers per output per render attempt and
+counts overflow separately. PID zero denotes unavailable peer credentials.
+No window titles, process arguments, screen contents or cursor coordinates
+are written. The nested winit backend can log commit batches for tests with
+`COSMIC_KMS_SOURCES=1 RUST_LOG=cosmic_redraw=info`.
+
+```sh
+python3 sources.py "$XDG_RUNTIME_DIR"/cosmic-kms-$(pgrep -u "$UID" -xo cosmic-comp)-*.csv
+```
+
+A batch contains commits that requested a render since the previous sample
+of that output's pending requests. Only presented frames reach the CSV.
+Empty or failed attempts can consume a batch. Xwayland and application
+helpers may serve multiple windows. PIDs can be reused. Commit groups
+describe concurrent requests, not exclusive ownership of damage. Internal
+animations, input and capture can also schedule renders. Cursor and overlay
+change flags compare plane element identity, commit and geometry with the
+previous presentation. A zero-damage frame alone does not establish waste.
+
+For a current login, add `--live-names` to resolve PIDs through local
+`/proc` at display time. Check the numeric IDs before attributing historical
+activity to a process that may have restarted.

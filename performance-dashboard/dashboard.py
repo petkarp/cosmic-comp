@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from collections import deque
 from pathlib import Path
+import os
+import sqlite3
+import history
+from attribution import Attribution, snapshot
 import subprocess
 import threading
 import time
@@ -107,6 +111,69 @@ class Tile:
             cr.fill()
 
 
+class HistoryChart:
+    names = ('Platform', 'Package', 'Cores', 'Uncore', 'Memory', 'Health')
+
+    def __init__(self):
+        self.widget = box(True, 7, 'row-group')
+        self.domain = Gtk.DropDown.new_from_strings(
+            [history.LABELS.get(n, n) for n in self.names[:-1]] + ['Battery health'])
+        self.period = Gtk.DropDown.new_from_strings(['1 hour', '24 hours', '7 days'])
+        self.period.set_selected(2)
+        self.widget.append(row(self.domain, self.period))
+        self.info = label('', 'head')
+        self.widget.append(self.info)
+        self.graph = Gtk.DrawingArea(content_height=126)
+        self.graph.set_draw_func(self.draw)
+        self.widget.append(self.graph)
+        self.left, self.right = label(''), label('')
+        self.widget.append(row(self.left, self.right))
+        for menu in (self.period, self.domain):
+            menu.connect('notify::selected', self.refresh)
+        self.refresh()
+
+    def refresh(self, *_):
+        name = self.names[self.domain.get_selected()]
+        hours = (1, 24, 168)[self.period.get_selected()]
+        self.unit = '%' if name == 'Health' else ' W'
+        try:
+            start, step, self.values = history.series(name, hours)
+        except (OSError, sqlite3.Error):
+            self.values = []
+            self.info.set_text('Could not read local history.')
+            self.left.set_text('')
+            self.right.set_text('')
+        else:
+            observed = [v for v in self.values if v is not None]
+            self.ceiling = max([.01, *observed])
+            self.info.set_text(
+                f'Latest {observed[-1]:.2f}{self.unit}    ·    Peak {max(observed):.2f}{self.unit}'
+                if observed else 'No saved samples in this period')
+            self.left.set_text(time.strftime('%d %b %H:%M', time.localtime(start)))
+            self.right.set_text(f'{step//60} min averages   ·   gaps are unsampled   ·   now')
+        self.graph.queue_draw()
+
+    def draw(self, area, cr, width, height):
+        if not self.values or all(v is None for v in self.values):
+            return
+        stride = (width-54)/len(self.values)
+        for frac in (0, .5, 1):
+            y = height-9 - frac*(height-18)
+            cr.set_source_rgb(.19,.25,.32)
+            cr.move_to(54, y)
+            cr.line_to(width, y)
+            cr.stroke()
+            cr.set_source_rgb(.69,.76,.83)
+            cr.move_to(0, y+4)
+            cr.show_text(f'{self.ceiling*frac:.2f}{self.unit}')
+        cr.set_source_rgb(.38,.88,.8)
+        for i, value in enumerate(self.values):
+            if value is not None:
+                h = max(1, (height-18)*value/self.ceiling)
+                cr.rectangle(54+i*stride, height-9-h, max(1, stride*.8), h)
+        cr.fill()
+
+
 class Dashboard(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
@@ -114,6 +181,7 @@ class Dashboard(Gtk.Application):
         self.readings = {}
         self.displays = {}
         self.closing = False
+        self.health_pct = None
         self.power_state = 'Off'
         self.sensors = Sensors()
         self.pending = False
@@ -140,7 +208,12 @@ class Dashboard(Gtk.Application):
         outer = box(True, 12)
         for side in ('top','bottom','start','end'):
             getattr(outer,'set_margin_'+side)(16)
-        self.win.set_child(outer)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    propagate_natural_height=True, max_content_height=850)
+        scroll.set_child(outer)
+        self.win.set_child(scroll)
+        self.component_watts = (None,) * 3
+        self.save_history = threading.Event()
         self.switch = Gtk.Switch(active=False, valign=Gtk.Align.CENTER)
         self.switch.set_tooltip_text('A one-pixel surface on each output requests continuous frames. Switch off to measure idle power.')
         self.switch.connect('notify::active', self.toggle)
@@ -168,7 +241,7 @@ class Dashboard(Gtk.Application):
             outer.append(pair)
         stats = box(True,7,'row-group')
         self.fields = {}
-        for title in ['Camera input','Video engine','Fan speed','CPU throttle events','Platform power','Battery']:
+        for title in ['Camera input','Video engine','Fan speed','CPU throttle events','Platform power','Battery','Battery health']:
             self.fields[title] = label('—','head')
             stats.append(row(label(title),self.fields[title]))
         self.fields['Camera input'].set_tooltip_text('Active PipeWire camera format. Actual transmitted resolution can differ.')
@@ -187,7 +260,42 @@ class Dashboard(Gtk.Application):
         self.summary = label('Battery logging needs no authorization')
         self.summary.set_ellipsize(Pango.EllipsizeMode.END)
         outer.append(row(self.summary, self.record_button))
+        self.parts = box(True, 5, 'row-group')
+        self.parts.set_visible(False)
+        self.components = label('', 'head')
+        self.components.set_tooltip_text('GPU is Intel graphics uncore (PP1). It overlaps package power.')
+        self.parts.append(self.components)
+        grid = Gtk.Grid(column_spacing=16, row_spacing=2)
+        self.process_rows = []
+        for i in range(6):
+            cells = []
+            for j, title in enumerate(('Process · PID', 'Est. core W', 'Session Wh')):
+                cell = label(title if not i else '—', 'head' if not i else 'detail')
+                cell.set_xalign(1 if j else 0)
+                if not j:
+                    cell.set_hexpand(True)
+                    cell.set_ellipsize(Pango.EllipsizeMode.END)
+                grid.attach(cell, j, i, 1, 1)
+                cells.append(cell)
+            if i:
+                self.process_rows.append(cells)
+        self.parts.append(grid)
+        self.note = label('')
+        self.note.set_wrap(True)
+        self.parts.append(self.note)
+        self.save = Gtk.CheckButton(label='Save 7 days of power and app names')
+        self.save.connect('toggled', self.history_toggle)
+        self.parts.append(self.save)
+        outer.append(self.parts)
+        self.history_status = label('Local SQLite history · off')
+        self.history_status.set_ellipsize(Pango.EllipsizeMode.END)
+        show = Gtk.Button(label='Last 7 days')
+        show.add_css_class('action')
+        show.connect('clicked', self.show_history)
+        outer.append(row(self.history_status, show))
         self.win.present()
+        if os.environ.pop('COSMIC_PERFORMANCE_ENABLE_WATTS', '') == '1':
+            GLib.idle_add(self.power_click, self.button)
         self.toggle(self.switch,None)
         self.tick()
         GLib.timeout_add(1000,self.tick)
@@ -241,9 +349,63 @@ class Dashboard(Gtk.Application):
         self.displays.clear()
         self.waiting.set_visible(True)
 
+    def history_toggle(self, button):
+        if button.get_active() and 'watts' in self.children:
+            self.save_history.set()
+            self.history_status.set_text('Saving locally · updates each minute')
+        else:
+            self.save_history.clear()
+            self.history_status.set_text('Local SQLite history · off')
+
+    def history_error(self, child):
+        if self.children.get('watts') is child:
+            self.save.set_active(False)
+            self.history_status.set_text('Could not save history · check disk access')
+
+    def show_history(self, button):
+        try:
+            text = history.summary()
+        except (OSError, sqlite3.Error):
+            text = 'Could not read local history.'
+        popup = Gtk.Window(transient_for=self.win, title='Last 7 days · saved intervals')
+        body = box(True, 10, 'tile')
+        popup.add_css_class('monitor')
+        body.append(HistoryChart().widget)
+        body.append(label('Seven-day totals', 'accent'))
+        body.append(label(text, 'head'))
+        body.append(label('Updated each minute and when saving stops.'))
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    propagate_natural_height=True, max_content_height=720)
+        scroll.set_child(body)
+        popup.set_default_size(540, 660)
+        popup.set_child(scroll)
+        popup.present()
+
+    def clear_parts(self):
+        self.parts.set_visible(False)
+        self.component_watts = (None,) * 3
+
+    def show_parts(self, fields, rows):
+        self.component_watts = tuple(None if v == '-' else float(v) for v in fields[5:8])
+        self.components.set_text('     '.join(history.LABELS.get(name, name) + '  ' + fmt(value, ' W', 2)
+            for name, value in zip(history.DOMAINS[2:], self.component_watts)))
+        for i, cells in enumerate(self.process_rows):
+            values = ('—', '—', '—')
+            if i < len(rows):
+                name, pid, watts, wh = rows[i]
+                values = (f'{name} · {pid}', f'{watts:.3f}', f'{wh:.6f}')
+            for cell, value in zip(cells, values):
+                cell.set_text(value)
+        self.note.set_text('CPU time share since enabling watts. GPU and memory excluded. Counters overlap.'
+                           if self.component_watts[0] is not None else
+                           'Waiting for CPU core readings · — means unavailable.')
+        self.parts.set_visible(True)
+
     def power_click(self, button):
         if 'watts' in self.children:
             self.stop('watts')
+            self.save.set_active(False)
+            self.clear_parts()
             self.power_state = 'Off'
             button.set_label('Enable watts')
             self.power.series.clear()
@@ -251,7 +413,7 @@ class Dashboard(Gtk.Application):
             self.power_state = 'Waiting for authorization'
             button.set_label('Cancel')
             self.spawn('watts',['pkexec','--disable-internal-agent','/usr/bin/python3',
-                                '-I','-S','-u','-c',READER,'--energy'])
+                                '-I','-S','-u','-c',READER,'--parts'])
 
     def spawn(self, key, command):
         try:
@@ -263,19 +425,64 @@ class Dashboard(Gtk.Application):
 
         def listen():
             with child.stdout:
-                for line in child.stdout:
-                    GLib.idle_add(self.receive,key,child,line)
+                if key == 'watts':
+                    self.listen_power(child)
+                else:
+                    for line in child.stdout:
+                        GLib.idle_add(self.receive,key,child,line)
             child.wait()
             GLib.idle_add(self.ended,key,child)
-        threading.Thread(target=listen,daemon=True).start()
+        threading.Thread(target=listen, daemon=key != 'watts').start()
 
-    def receive(self,key,child,line):
+    def listen_power(self, child):
+        meter = Attribution()
+        previous = db = None
+        saving = False
+        reported = False
+        for line in child.stdout:
+            fields = line.split()
+            end = float(fields[2])
+            if previous is not None and not reported:
+                available = [n for n, v in zip(history.DOMAINS, fields[:2]+fields[5:8]) if v != "-"]
+                print("Active counters", ", ".join(available), flush=True)
+                reported = True
+            try:
+                rows = meter.sample(snapshot(), fields[8], end)
+            except (OSError, ValueError, IndexError):
+                meter, rows = Attribution(), []
+            GLib.idle_add(self.receive, 'watts', child, line, rows)
+            enabled = self.save_history.is_set() and self.children.get('watts') is child
+            try:
+                if enabled and saving:
+                    if db is None:
+                        db = history.History()
+                    values = [None if v == '-' else float(v) for v in fields[:2]+fields[5:8]]
+                    db.add(time.time(), end-previous, values, meter.shares,
+                           self.health_pct)
+                elif db is not None:
+                    db.close()
+                    db = None
+            except (OSError, sqlite3.Error):
+                if db is not None:
+                    db.db.close()
+                    db = None
+                GLib.idle_add(self.history_error, child)
+            previous, saving = end, enabled
+        if db is not None:
+            try:
+                db.close()
+            except sqlite3.Error:
+                GLib.idle_add(self.history_error, child)
+
+    def receive(self,key,child,line,rows=()):
         if self.children.get(key) is not child or self.closing:
             return
         fields = line.split()
         if key == 'watts':
             self.readings['watts'] = (time.monotonic(),[None if v=='-' else float(v) for v in fields[:2]])
-            if self.recording and len(fields) == 5:
+            if len(fields) == 9:
+                self.show_parts(fields, rows)
+            if self.recording and len(fields) >= 5:
                 self.recording.add_counters(float(fields[2]), fields[3], fields[4])
             self.power_state = 'Intel RAPL'
             self.button.set_label('Disable watts')
@@ -295,6 +502,8 @@ class Dashboard(Gtk.Application):
             return
         self.children.pop(key,None)
         if key=='watts':
+            self.save.set_active(False)
+            self.clear_parts()
             self.power_state='Authorization unavailable'
             self.readings.pop('watts',None)
             self.button.set_label('Retry watts')
@@ -351,6 +560,11 @@ class Dashboard(Gtk.Application):
             self.on_battery = mobile
             self.switch.set_active(False if mobile else self.ac_probe)
         draw = fmt(bat['battery_W'],' W',2) if mobile else bat['status']
+        self.health_pct = bat.get('health_pct')
+        self.fields['Battery health'].set_text(
+            fmt(self.health_pct, '%', 1) + '  ·  ' + fmt(bat.get('full_Wh'), '', 2) +
+            ' / ' + fmt(bat.get('design_Wh'), ' Wh', 2) + '  ·  ' + fmt(bat.get('cycles'), ' cycles'))
+        self.fields['Battery health'].set_tooltip_text('Full charge capacity divided by original design capacity.')
         self.fields['Battery'].set_text(draw + '  ·  ' + fmt(bat['remaining_Wh'],' Wh left',2))
         for name,tile in self.displays.items():
             stamp,(fps,late,worst,hz) = self.readings[name]
@@ -366,6 +580,7 @@ class Dashboard(Gtk.Application):
         stamp,(watts,psys) = self.readings.get('watts',(0,(None,None)))
         if now-stamp>3:
             watts=psys=None
+            self.clear_parts()
         self.power.set(watts,fmt(watts,' W',1),self.power_state)
         detail = 'Compositor ' + fmt(m.get('compositor_gpu'), '%', 1)
         if m['gpu_throttle']:
@@ -379,7 +594,8 @@ class Dashboard(Gtk.Application):
             session = self.recording
             try:
                 session.append(stamp_boot, bat, package_W=watts, platform_W=psys,
-                               cpu_pct=m['cpu'], gpu_pct=m['gpu'], video_pct=m['video'],
+                               core_W=self.component_watts[0], uncore_W=self.component_watts[1],
+                               dram_W=self.component_watts[2], cpu_pct=m['cpu'], gpu_pct=m['gpu'], video_pct=m['video'],
                                compositor_gpu_pct=m.get('compositor_gpu'),
                                temp_C=m['temp'], fan_rpm=m['fan'], throttle_events=m['throttle'],
                                probe=self.switch.get_active())

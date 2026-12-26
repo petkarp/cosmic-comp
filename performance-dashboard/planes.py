@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Summarize v36 COSMIC plane use without running a visible probe."""
+"""Summarize COSMIC plane use without running a visible probe."""
 import argparse
 from collections import Counter
 import csv
@@ -21,10 +21,15 @@ def summarize(stream):
             result['postprocessed'] += 1
             continue
         group = 'fullscreen' if int(row['fullscreen']) else 'desktop'
-        result[group] += 1
-        result[group, 'direct'] += int(row['primary_direct'])
-        result[group, 'allowed'] += int(row['overlay_allowed'])
-        result[group, 'used'] += int(row['overlays']) > 0
+        groups = [group]
+        if group == 'fullscreen' and row.get('elements_count') == '1':
+            groups.append('fullscreen-single')
+        for category in groups:
+            result[category] += 1
+            result[category, 'direct'] += int(row['primary_direct'])
+            result[category, 'allowed'] += int(row['overlay_allowed'])
+            result[category, 'used'] += int(row['overlays']) > 0
+            result[category, 'composited'] += not (int(row['primary_direct']) or int(row['overlays']))
     return result
 
 
@@ -35,6 +40,7 @@ if __name__ == '__main__':
         with path.open() as stream:
             counts = summarize(stream)
         print(path.name, 'postprocessed excluded', counts['postprocessed'])
-        for group in ('desktop', 'fullscreen'):
+        for group in ('desktop', 'fullscreen', 'fullscreen-single'):
             print(group, counts[group], 'presentations, direct primary', counts[group, 'direct'],
-                  'overlay allowed', counts[group, 'allowed'], 'overlay used', counts[group, 'used'])
+                  'overlay allowed', counts[group, 'allowed'], 'overlay used', counts[group, 'used'],
+                  'neither', counts[group, 'composited'])

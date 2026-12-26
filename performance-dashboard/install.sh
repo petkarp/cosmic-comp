@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 ./build.sh
 dst="$HOME/.local/lib/cosmic-performance"
 mkdir -p "$dst" "$HOME/.local/bin" "$HOME/.local/share/applications"
-install -m 644 energy.py metrics.py power.py "$dst/"
+install -m 644 history.py attribution.py energy.py metrics.py power.py "$dst/"
 install -m 755 dashboard.py ../target/dashboard/probe "$dst/"
 ln -sfn "$dst/dashboard.py" "$HOME/.local/bin/cosmic-performance"
 cat > "$HOME/.local/share/applications/io.github.petkarp.CosmicPerformance.desktop" <<DESKTOP
