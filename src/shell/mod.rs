@@ -2210,6 +2210,14 @@ impl Shell {
     }
 
     pub fn visible_output_for_surface(&self, surface: &WlSurface) -> Option<&Output> {
+        self.output_for_surface(surface, false)
+    }
+
+    pub(crate) fn redraw_output_for_commit(&self, surface: &WlSurface) -> Option<&Output> {
+        self.output_for_surface(surface, true)
+    }
+
+    fn output_for_surface(&self, surface: &WlSurface, rendering: bool) -> Option<&Output> {
         // NOTE: Keep in sync with surface iteration in `render_input_order_internal`
 
         if let Some(session_lock) = &self.session_lock {
@@ -2233,24 +2241,36 @@ impl Shell {
             }
         }
 
-        self.outputs()
-            // layer map surface?
-            .find(|o| {
-                let map = layer_map_for_output(o);
-                map.layer_for_surface(surface, WindowSurfaceType::ALL)
-                    .is_some()
-            })
-            // pending layer map surface?
-            .or_else(|| {
-                self.pending_layers.iter().find_map(|pending| {
-                    let mut found = false;
-                    pending.surface.with_surfaces(|s, _| {
-                        if s == surface {
-                            found = true;
-                        }
-                    });
-                    found.then_some(&pending.output)
-                })
+        for output in self.outputs() {
+            // Release the layer map before testing overview visibility, which
+            // acquires the same lock.
+            let layer = layer_map_for_output(output)
+                .layer_for_surface(surface, WindowSurfaceType::ALL)
+                .cloned();
+            if let Some(layer) = layer {
+                if rendering && layer.wl_surface() == surface {
+                    let state = layer.user_data().get_or_insert(LayerRedraw::default);
+                    if state.skip(layer.layer(), Instant::now(), || {
+                        layer.namespace() != crate::utils::quirks::WORKSPACE_OVERVIEW_NAMESPACE
+                            && focus::fullscreen_hides_layers(self, output)
+                    }) {
+                        return None;
+                    }
+                }
+                return Some(output);
+            }
+        }
+        // pending layer map surface?
+        self.pending_layers
+            .iter()
+            .find_map(|pending| {
+                let mut found = false;
+                pending.surface.with_surfaces(|s, _| {
+                    if s == surface {
+                        found = true;
+                    }
+                });
+                found.then_some(&pending.output)
             })
             // override redirect window?
             .or_else(|| {
@@ -2284,9 +2304,11 @@ impl Shell {
                     workspace
                         .get_fullscreen_surfaces()
                         .any(|f| f.surface.has_surface(surface, WindowSurfaceType::ALL))
-                        || workspace
-                            .mapped()
-                            .any(|e| e.has_surface(surface, WindowSurfaceType::ALL))
+                        || ((!rendering
+                            || workspace.renders_mapped_windows(self.seats.last_active()))
+                            && workspace
+                                .mapped()
+                                .any(|e| e.has_surface(surface, WindowSurfaceType::ALL)))
                 })
             })
             // cursor and drag surfaces
@@ -5677,4 +5699,39 @@ mod animation_tests {
             assert!(set.animation_requested(AnimationQuery::Schedule, true, false));
         }
     }
+}
+
+// Per layer root, on the Wayland event thread only. Keep the first commit
+// after changing layers and allow the same periodic progress as send_frames.
+#[derive(Default)]
+struct LayerRedraw(std::cell::Cell<Option<(Layer, Instant)>>);
+
+impl LayerRedraw {
+    fn skip(&self, layer: Layer, now: Instant, hidden: impl FnOnce() -> bool) -> bool {
+        if layer != Layer::Overlay
+            && self.0.get().is_some_and(|(previous, sent)| {
+                previous == layer
+                    && now.saturating_duration_since(sent) < Duration::from_millis(995)
+            })
+            && hidden()
+        {
+            return true;
+        }
+        self.0.set(Some((layer, now)));
+        false
+    }
+}
+
+#[test]
+fn layer_redraw_preserves_overlay_transitions_and_periodic_progress() {
+    let state = LayerRedraw::default();
+    let t = Instant::now();
+    for layer in [Layer::Top, Layer::Bottom, Layer::Background] {
+        assert!(!state.skip(layer, t, || true));
+        assert!(state.skip(layer, t, || true));
+        assert!(!state.skip(layer, t, || false));
+    }
+    assert!(!state.skip(Layer::Background, t + Duration::from_millis(995), || true));
+    assert!(!state.skip(Layer::Overlay, t, || true));
+    assert!(!state.skip(Layer::Overlay, t, || true));
 }

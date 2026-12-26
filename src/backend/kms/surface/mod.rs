@@ -141,6 +141,7 @@ pub struct SurfaceThreadState {
     compositor: Option<GbmDrmOutput>,
 
     state: QueueState,
+    queued_wakeup: Option<RedrawWakeup>,
     paused: bool,
     timings: Timings,
     trace: Option<latency::Trace>,
@@ -529,7 +530,7 @@ impl Drop for Surface {
     }
 }
 
-// Only coalesce requests that have not yet reached the surface thread.
+// Coalesce requests until the timer starts reading the scene.
 // Its QueueState still controls timers and redraws during page flips.
 fn enqueue_redraw(sender: &Sender<ThreadCommand>, pending: &Arc<AtomicBool>) {
     if !pending.swap(true, Ordering::AcqRel)
@@ -538,6 +539,17 @@ fn enqueue_redraw(sender: &Sender<ThreadCommand>, pending: &Arc<AtomicBool>) {
             .is_err()
     {
         pending.store(false, Ordering::Release);
+    }
+}
+
+// Keep one wakeup outstanding through the timer's batching window. Releasing
+// it before reading any client state lets commits racing the draw queue again.
+// The flag belongs to a single DPMS generation.
+struct RedrawWakeup(Arc<AtomicBool>);
+
+impl Drop for RedrawWakeup {
+    fn drop(&mut self) {
+        self.0.swap(false, Ordering::AcqRel);
     }
 }
 
@@ -592,9 +604,10 @@ fn surface_thread(
         vrr_mode: AdaptiveSync::Disabled,
 
         state: QueueState::Idle,
+        queued_wakeup: None,
         paused: false,
         timings: Timings::new(None, None, false, target_node),
-        trace: latency::Trace::new(&name),
+        trace: latency::Trace::new(&output),
         frame_callback_seq: 0,
         retry_at_estimated_vblank: false,
         thread_sender,
@@ -653,13 +666,18 @@ fn surface_thread(
                 state.on_vblank(metadata);
             }
             Event::Msg(ThreadCommand::ScheduleRender(pending)) => {
-                // A request arriving after dequeue must be able to wake us again.
-                pending.swap(false, Ordering::AcqRel);
+                let wakeup = RedrawWakeup(pending);
                 if !startup_done.load(Ordering::SeqCst) {
                     return;
                 }
 
                 state.queue_redraw(false);
+                if matches!(
+                    state.state,
+                    QueueState::Queued(_) | QueueState::WaitingForEstimatedVBlankAndQueued { .. }
+                ) {
+                    state.queued_wakeup = Some(wakeup);
+                }
             }
             Event::Msg(ThreadCommand::UpdateMirroring(mirroring_output)) => {
                 state.update_mirroring(mirroring_output);
@@ -684,6 +702,7 @@ fn surface_thread(
                 state.vrr_mode = vrr;
             }
             Event::Msg(ThreadCommand::DpmsOff) => {
+                state.queued_wakeup.take();
                 if let Some(compositor) = state.compositor.as_mut() {
                     if let Err(err) = compositor.with_compositor(|c| c.clear()) {
                         error!("Failed to set DPMS off: {:?}", err);
@@ -734,6 +753,7 @@ fn surface_thread(
 
 impl SurfaceThreadState {
     fn suspend(&mut self, tx: SyncSender<()>) {
+        self.queued_wakeup.take();
         self.active.store(false, Ordering::SeqCst);
         let _ = self.compositor.take();
 
@@ -835,6 +855,7 @@ impl SurfaceThreadState {
             self.state,
             QueueState::WaitingForVBlank { .. } | QueueState::Idle
         ) {
+            self.queued_wakeup.take();
             match mem::replace(&mut self.state, QueueState::Idle) {
                 QueueState::WaitingForVBlank { .. } | QueueState::Idle => unreachable!(),
                 QueueState::Queued(token) | QueueState::WaitingForEstimatedVBlank(token) => {
@@ -1061,6 +1082,7 @@ impl SurfaceThreadState {
         let token = self
             .loop_handle
             .insert_source(timer, move |_time, _, state| {
+                state.queued_wakeup.take();
                 if let Err(err) = state.redraw(estimated_presentation, planned_start, now) {
                     let name = state.output.name();
                     warn!(?name, "Failed to submit rendering: {:?}", err);
@@ -1149,6 +1171,10 @@ impl SurfaceThreadState {
             let shell = self.shell.read();
             let output = self.mirroring.as_ref().unwrap_or(&self.output);
             let animations_going = shell.animations_going_on(output);
+            if let Some(trace) = &mut self.trace {
+                trace.frame.animations = animations_going;
+                trace.frame.sources = trace.sources.as_ref().map(|sources| sources.take());
+            }
             if let Some((_, workspace)) = shell.workspaces.active(output) {
                 let seat = shell.seats.last_active();
                 if let Some(fullscreen_surface) = workspace.get_fullscreen(seat) {
@@ -1260,13 +1286,7 @@ impl SurfaceThreadState {
             cross_gpu: render_node != self.target_node,
             under_load: self.timings.reduce_effects(),
         }
-        .apply(self.frame_flags.union(additional_frame_flags), || {
-            elements
-                .iter()
-                .filter(|e| e.kind() != Kind::Cursor)
-                .nth(1)
-                .is_some()
-        });
+        .apply(self.frame_flags.union(additional_frame_flags));
         if let Some(trace) = &mut self.trace {
             trace.frame.fullscreen = has_active_fullscreen;
             trace.frame.overlay_allowed =
@@ -1484,6 +1504,11 @@ impl SurfaceThreadState {
             (trace.frame.blur_count, trace.frame.blur_ns) = end_blur_stats();
             if let Ok(result) = &res {
                 trace.frame.overlays = result.overlay_elements.len();
+                trace.record_planes(
+                    result.cursor_element,
+                    &result.overlay_elements,
+                    self.output.current_scale().fractional_scale(),
+                );
                 trace.frame.primary_direct =
                     matches!(&result.primary_element, PrimaryPlaneElement::Element(_));
                 trace.record_damage(match &result.primary_element {
@@ -2166,7 +2191,7 @@ mod redraw_tests {
     use super::*;
 
     #[test]
-    fn a_burst_queues_one_redraw_until_dequeue() {
+    fn a_burst_queues_one_redraw_until_render_start() {
         let (tx, rx) = channel();
         let pending = Arc::default();
         for _ in 0..100 {
@@ -2176,7 +2201,12 @@ mod redraw_tests {
             panic!()
         };
         assert!(rx.try_recv().is_err());
-        assert!(flag.swap(false, Ordering::AcqRel));
+        let queued = RedrawWakeup(flag);
+        for _ in 0..100 {
+            enqueue_redraw(&tx, &pending);
+        }
+        assert!(rx.try_recv().is_err());
+        drop(queued);
         enqueue_redraw(&tx, &pending);
         assert!(matches!(
             rx.try_recv(),
@@ -2195,7 +2225,7 @@ mod redraw_tests {
         let ThreadCommand::ScheduleRender(old) = rx.try_recv().unwrap() else {
             panic!()
         };
-        old.swap(false, Ordering::AcqRel);
+        drop(RedrawWakeup(old));
         assert!(after.load(Ordering::Acquire));
         assert!(matches!(rx.try_recv(), Ok(ThreadCommand::DpmsOff)));
         assert!(matches!(
@@ -2233,8 +2263,9 @@ fn animation_sampling_stays_within_one_refresh() {
     }
 }
 
-// Restrict the existing device/lease flags. Only try extra KMS assignments
-// for layered fullscreen frames, leaving a lone surface on the primary path.
+// Smithay tries primary scanout first. Keep overlay fallback available
+// for a single fullscreen video buffer too (e.g. a different pixel format).
+// Never expand device/lease flags or relax primary format restrictions.
 #[derive(Default, Clone, Copy)]
 struct PlanePolicy {
     fullscreen: bool,
@@ -2248,7 +2279,7 @@ struct PlanePolicy {
 }
 
 impl PlanePolicy {
-    fn apply(self, mut flags: FrameFlags, layered: impl FnOnce() -> bool) -> FrameFlags {
+    fn apply(self, mut flags: FrameFlags) -> FrameFlags {
         let overlay = FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
         if flags.contains(overlay)
             && (self.animating
@@ -2258,8 +2289,7 @@ impl PlanePolicy {
                         || self.capturing
                         || self.transformed
                         || self.cross_gpu
-                        || self.under_load
-                        || !layered())))
+                        || self.under_load)))
         {
             flags.remove(overlay);
         }
@@ -2282,22 +2312,19 @@ mod plane_tests {
     };
 
     #[test]
-    fn only_layered_fullscreen_opts_in() {
+    fn fullscreen_preserves_primary_first_and_overlay_fallback() {
         let flags = FrameFlags::DEFAULT | FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
         let off = flags.difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-        assert_eq!(ON.apply(flags, || true), flags);
-        assert_eq!(ON.apply(flags, || false), off);
-        assert_eq!(ON.apply(off, || unreachable!()), off);
-        assert_eq!(
-            PlanePolicy::default().apply(flags, || unreachable!()),
-            flags
-        );
+        assert_eq!(ON.apply(flags), flags);
+        assert_eq!(ON.apply(FrameFlags::empty()), FrameFlags::empty());
+        assert_eq!(ON.apply(off), off);
+        assert_eq!(PlanePolicy::default().apply(flags), flags);
         assert_eq!(
             PlanePolicy {
                 animating: true,
                 ..Default::default()
             }
-            .apply(flags, || unreachable!()),
+            .apply(flags),
             off
         );
     }
@@ -2333,7 +2360,7 @@ mod plane_tests {
         ] {
             let flags = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
             assert_eq!(
-                policy.apply(flags, || unreachable!()),
+                policy.apply(flags),
                 flags.difference(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT)
             );
         }

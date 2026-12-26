@@ -329,7 +329,16 @@ impl CompositorHandler for State {
         let mut shell = self.common.shell.write();
 
         // schedule a new render
-        if let Some(output) = shell.visible_output_for_surface(surface) {
+        // Mapping can itself change focus and reveal a workspace. For ordinary
+        // commits skip clients hidden behind a settled fullscreen window.
+        let redraw_output = if mapped {
+            shell.visible_output_for_surface(surface)
+        } else {
+            shell.redraw_output_for_commit(surface)
+        };
+        let scheduled = redraw_output.is_some();
+        if let Some(output) = redraw_output {
+            crate::backend::redraw::commit(output, surface, &self.common.display_handle);
             self.backend.schedule_render(output);
         }
 
@@ -421,6 +430,10 @@ impl CompositorHandler for State {
             let changed = layer_map_for_output(&output).arrange();
             if changed {
                 shell.workspaces.recalculate();
+                // Even a hidden panel can change the usable area.
+                if !scheduled {
+                    self.backend.schedule_render(&output);
+                }
             }
         }
     }

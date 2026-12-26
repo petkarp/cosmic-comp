@@ -384,7 +384,10 @@ impl Timings {
         let jitter = (interval / 16).min(Duration::from_micros(750));
         let near_vblank = delay >= interval.saturating_sub(jitter);
         if !self.vrr && !interval.is_zero() && near_vblank {
-            wait = wait.min(interval / 4);
+            // The early batching cap often wins over render_delay. Apply
+            // the recovery allowance to both bounds before taking the min,
+            // so pressure has an effect here without counting it twice.
+            wait = wait.min((interval / 4).saturating_sub(self.extra_margin));
         }
         // A quiet output can need extra time to wake the GPU. After a
         // skipped refresh keep a short batching window for related commits.
@@ -833,6 +836,49 @@ mod tests {
         timings.vendor = Some(0x10de);
         timings.update_margin(ms(16), ms(20), Duration::ZERO, Duration::ZERO);
         assert_eq!(timings.extra_margin, ms(0));
+    }
+
+    #[test]
+    fn loaded_vblank_starts_earlier_then_recovers() {
+        for period in [16_666_667, 10_000_000] {
+            let interval = Duration::from_nanos(period);
+            let mut t = fixed_refresh();
+            t.set_refresh_interval(Some(interval));
+            for i in 1..=5 {
+                let last = interval * i;
+                t.previous_frames.push_back(Frame {
+                    render_start: (last - Duration::from_millis(2)).into(),
+                    render_duration_elements: Duration::ZERO,
+                    render_duration_draw: Duration::from_millis(1),
+                    presentation_submitted: (last - Duration::from_millis(1)).into(),
+                    presentation_presented: last.into(),
+                });
+                if i == 1 {
+                    // With no five-frame forecast the half-period fallback
+                    // can already be earlier than the batching cap at 100 Hz.
+                    let fallback = interval / 2 - BASE_SAFETY_MARGIN;
+                    t.update_margin(last, last + interval, last, Duration::ZERO);
+                    assert_eq!(
+                        t.next_frame(last),
+                        (
+                            last + interval,
+                            fallback.min(interval / 4 - Duration::from_millis(1))
+                        )
+                    );
+                    t.extra_margin = Duration::ZERO;
+                }
+            }
+            let last = interval * 5;
+            let baseline = t.next_frame(last);
+            t.update_margin(last, last + interval, last, Duration::ZERO);
+            let recovered = t.next_frame(last);
+            assert_eq!(baseline.0, recovered.0);
+            assert_eq!(baseline.1 - recovered.1, Duration::from_millis(1));
+            for _ in 0..20 {
+                t.update_margin(last, last, last, Duration::ZERO);
+            }
+            assert_eq!(t.next_frame(last), baseline);
+        }
     }
 
     #[test]

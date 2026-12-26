@@ -238,6 +238,7 @@ pub struct BlurElement {
     commit: CommitCounter,
     src: Size<f64, Buffer>,
     extended_offset: Point<f64, Logical>,
+    filter_inset: i32,
     geometry: Rectangle<f64, Logical>,
     scaling_shaders: BlurShaders,
     render_shader: GlesTexProgram,
@@ -388,6 +389,7 @@ impl BlurElement {
             src,
             geometry,
             extended_offset,
+            filter_inset: filter_inset(radius, extended_geo.size, src.to_i32_round()),
             scaling_shaders: BlurShaders::get(renderer),
             render_shader: ClippingShader::get(renderer),
             offset: state.offset,
@@ -530,6 +532,7 @@ where
             &mut textures,
             self.offset,
             self.passes,
+            self.filter_inset,
         )
         .map_err(R::from_gles_error)?;
         let data = gles_frame.egl_context().user_data();
@@ -695,28 +698,53 @@ fn blit_from_active_fb(
     }
 }
 
-/// What a blur step needs to clear. Each step only draws into the top-left corner, but the
-/// shaders read a few texels past it (up to `offset`, plus one for linear filtering). Reads past
-/// the left or top edge wrap around to the right or bottom edge (the textures use GL_REPEAT), so
-/// we clear those strips too. That way every sample outside the drawn area still sees
-/// transparent pixels, like when the whole texture was cleared.
+/// Both blur shaders write every fragment with blending disabled (the draw
+/// declares its entire destination opaque). Only clear the filter footprint
+/// outside that destination. Include the opposite edges for GL_REPEAT and
+/// clamp the bands so they never overlap, even on very small textures.
 fn clear_rects(
     target: Size<i32, Physical>,
     full: Size<i32, Physical>,
     offset: f64,
-) -> [Rectangle<i32, Physical>; 4] {
+) -> [Rectangle<i32, Physical>; 5] {
     let margin = offset.ceil() as i32 + 2;
     let (w, h) = (
         (target.w + margin).min(full.w),
         (target.h + margin).min(full.h),
     );
-    let (mw, mh) = (margin.min(full.w), margin.min(full.h));
+    let (x, y) = ((full.w - margin).max(w), (full.h - margin).max(h));
     [
-        Rectangle::from_size((w, h).into()),
-        Rectangle::new((full.w - mw, 0).into(), (mw, h).into()),
-        Rectangle::new((0, full.h - mh).into(), (w, mh).into()),
-        Rectangle::new((full.w - mw, full.h - mh).into(), (mw, mh).into()),
+        Rectangle::new((target.w, 0).into(), (w - target.w, h).into()),
+        Rectangle::new((0, target.h).into(), (target.w, h - target.h).into()),
+        Rectangle::new((x, 0).into(), (full.w - x, h).into()),
+        Rectangle::new((0, y).into(), (w, full.h - y).into()),
+        Rectangle::new((x, y).into(), (full.w - x, full.h - y).into()),
     ]
+}
+
+// The clipping shader maps the padded texture back onto the original
+// window. No fragment outside that window contributes, but linear sampling
+// needs the adjacent texel. Keep a second texel for coordinate rounding.
+// Use the actual size ratio, including odd and downsampled textures.
+fn filter_inset(radius: f64, padded: Size<f64, Physical>, texture: Size<i32, Buffer>) -> i32 {
+    if padded.is_empty() || texture.is_empty() {
+        return 0;
+    }
+    let ratio = (texture.w as f64 / padded.w).min(texture.h as f64 / padded.h);
+    ((radius * ratio).floor() as i32 - 2).max(0)
+}
+
+// Propagate the required final area backwards through the upsampling
+// chain. Each level halves the coordinates (rounding down for odd sizes).
+// The furthest tap is offset / (level_size * 2^level) in normalized
+// coordinates. full_size / (level_size * 2^level) is always below two.
+// Keep two extra texels for bilinear filtering and rounding at each step.
+fn upsample_inset(mut inset: i32, level: usize, offset: f64) -> i32 {
+    let guard = (2. * offset).ceil() as i32 + 2;
+    for _ in 0..level {
+        inset = (inset / 2 - guard).max(0);
+    }
+    inset
 }
 
 fn render_blur(
@@ -725,18 +753,21 @@ fn render_blur(
     textures: &mut [&mut GlesTexture; 2],
     offset: f64,
     passes: usize,
+    filter_inset: i32,
 ) -> Result<(), GlesError> {
     // Every pass uses this same GLES context. finish() still records Smithay's
     // texture fences. The next pass samples the preceding write in command
     // order, so it needs no additional EGL wait on the exported frame fence.
-    for i in 0..passes {
+    for step in 0..2 * passes {
+        let down = step < passes;
+        let level = if down { step } else { 2 * passes - step };
+        let next = if down { level + 1 } else { level - 1 };
         let tex_size = textures[0].size();
         let [src_tex, target_tex] = textures;
         let mut fb = renderer.bind(*target_tex)?;
-
-        let adjusted_tex_size = tex_size.downscale(1 << i);
+        let adjusted_tex_size = tex_size.downscale(1 << level);
         let target_tex_size = tex_size
-            .downscale(1 << (i + 1))
+            .downscale(1 << next)
             .to_logical(1, Transform::Normal)
             .to_physical(1);
         let half_pixel = [
@@ -749,15 +780,35 @@ fn render_blur(
             tex_size.to_logical(1, Transform::Normal).to_physical(1),
             Transform::Normal,
         )?;
-        frame.clear(
-            Color32F::new(0., 0., 0., 0.),
-            &clear_rects(
-                target_tex_size,
-                tex_size.to_logical(1, Transform::Normal).to_physical(1),
-                offset,
-            ),
-        )?;
+        let full = tex_size.to_logical(1, Transform::Normal).to_physical(1);
+        if target_tex_size != full {
+            let mut bands = clear_rects(target_tex_size, full, offset);
+            let mut count = 0;
+            for i in 0..bands.len() {
+                if !bands[i].is_empty() {
+                    bands[count] = bands[i];
+                    count += 1;
+                }
+            }
+            frame.clear(Color32F::TRANSPARENT, &bands[..count])?;
+        }
+        // Scissor the original quad to preserve texture coordinates and
+        // interpolation exactly. Leave capture, downsampling and clears intact.
+        let inset = if down {
+            0
+        } else {
+            upsample_inset(filter_inset, next, offset)
+        };
+        let restrict = inset > 0 && 2 * inset < target_tex_size.w.min(target_tex_size.h);
         frame.with_context(|gl| unsafe {
+            if restrict {
+                gl.Scissor(
+                    inset,
+                    inset,
+                    target_tex_size.w - 2 * inset,
+                    target_tex_size.h - 2 * inset,
+                );
+            }
             gl.TexParameteri(
                 ffi::TEXTURE_2D,
                 ffi::TEXTURE_WRAP_S,
@@ -769,7 +820,7 @@ fn render_blur(
                 ffi::CLAMP_TO_EDGE as i32,
             );
         })?;
-        frame.render_texture_from_to(
+        let result = frame.render_texture_from_to(
             src_tex,
             Rectangle::from_size(adjusted_tex_size.to_f64()),
             Rectangle::from_size(target_tex_size),
@@ -777,80 +828,20 @@ fn render_blur(
             &[Rectangle::from_size(target_tex_size)],
             Transform::Normal,
             1.0,
-            Some(&shaders.down),
+            Some(if down { &shaders.down } else { &shaders.up }),
             &[
                 Uniform::new("half_pixel", half_pixel),
-                Uniform::new("offset", (offset / (1 << i) as f64) as f32),
+                Uniform::new("offset", (offset / (1 << level) as f64) as f32),
             ],
-        )?;
+        );
         frame.with_context(|gl| unsafe {
+            if restrict {
+                gl.Scissor(0, 0, full.w, full.h);
+            }
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
         })?;
-        drop(frame.finish()?);
-        std::mem::drop(fb);
-
-        textures.swap(0, 1);
-    }
-
-    for i in 0..passes {
-        let tex_size = textures[0].size();
-        let [src_tex, target_tex] = textures;
-        let mut fb = renderer.bind(*target_tex)?;
-
-        let adjusted_tex_size = tex_size.downscale(1 << (passes - i));
-        let target_tex_size = tex_size
-            .downscale(1 << (passes - i - 1))
-            .to_logical(1, Transform::Normal)
-            .to_physical(1);
-        let half_pixel = [
-            0.5 / (adjusted_tex_size.w as f32),
-            0.5 / (adjusted_tex_size.h as f32),
-        ];
-
-        let mut frame = renderer.render(
-            &mut fb,
-            tex_size.to_logical(1, Transform::Normal).to_physical(1),
-            Transform::Normal,
-        )?;
-        frame.clear(
-            Color32F::new(0., 0., 0., 0.),
-            &clear_rects(
-                target_tex_size,
-                tex_size.to_logical(1, Transform::Normal).to_physical(1),
-                offset,
-            ),
-        )?;
-        frame.with_context(|gl| unsafe {
-            gl.TexParameteri(
-                ffi::TEXTURE_2D,
-                ffi::TEXTURE_WRAP_S,
-                ffi::CLAMP_TO_EDGE as i32,
-            );
-            gl.TexParameteri(
-                ffi::TEXTURE_2D,
-                ffi::TEXTURE_WRAP_T,
-                ffi::CLAMP_TO_EDGE as i32,
-            );
-        })?;
-        frame.render_texture_from_to(
-            src_tex,
-            Rectangle::from_size(adjusted_tex_size.to_f64()),
-            Rectangle::from_size(target_tex_size),
-            &[Rectangle::from_size(target_tex_size)],
-            &[Rectangle::from_size(target_tex_size)],
-            Transform::Normal,
-            1.0,
-            Some(&shaders.up),
-            &[
-                Uniform::new("half_pixel", half_pixel),
-                Uniform::new("offset", (offset / (1 << (passes - i)) as f64) as f32),
-            ],
-        )?;
-        frame.with_context(|gl| unsafe {
-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
-            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
-        })?;
+        result?;
         drop(frame.finish()?);
         std::mem::drop(fb);
 
@@ -865,6 +856,68 @@ fn render_blur(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_panel_filters_only_visible_texels_and_guard() {
+        let padded = Size::from((2100., 340.));
+        let inset = filter_inset(150., padded, Size::from((1050, 170)));
+        assert_eq!(inset, 73);
+        assert_eq!(170 - 2 * inset, 24);
+        assert_eq!(filter_inset(0., padded, Size::from((1050, 170))), 0);
+        assert_eq!(filter_inset(150., padded, Size::from((1, 1))), 0);
+    }
+
+    #[test]
+    fn every_upsample_tap_stays_inside_the_previous_draw() {
+        for full in [301, 340, 621, 1050, 2099, 4140] {
+            for factor in [1, 2, 4] {
+                let texture = full / factor;
+                let final_inset = filter_inset(
+                    150.,
+                    Size::from((full as f64, full as f64)),
+                    Size::from((texture, texture)),
+                );
+                for offset in [1.5, 3., 5., 8.] {
+                    for level in 1..=4 {
+                        let input = texture >> level;
+                        let output = texture >> (level - 1);
+                        let required = upsample_inset(final_inset, level - 1, offset);
+                        let written = upsample_inset(final_inset, level, offset);
+                        if written == 0 {
+                            continue;
+                        }
+                        // Extremal tap at either edge, in input texels.
+                        let edge = (required as f64 + 0.5) * input as f64 / output as f64;
+                        let reach = offset * texture as f64 / (input << level) as f64;
+                        assert!(edge - reach >= written as f64 + 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filter_bands_cover_only_unwritten_samples() {
+        for (width, height) in [(1, 1), (3, 5), (21, 17), (64, 37)] {
+            let full = Size::from((width, height));
+            for level in 0..=4 {
+                let target = full.downscale(1 << level);
+                for offset in [0.5_f64, 3.25, 8.] {
+                    let margin = offset.ceil() as i32 + 2;
+                    let bands = clear_rects(target, full, offset);
+                    for y in 0..height {
+                        for x in 0..width {
+                            let written = x < target.w && y < target.h;
+                            let sampled = (x < target.w + margin || x >= width - margin)
+                                && (y < target.h + margin || y >= height - margin);
+                            let hits = bands.iter().filter(|r| r.contains((x, y))).count();
+                            assert_eq!(hits, usize::from(sampled && !written));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn budget_only_changes_the_current_output() {

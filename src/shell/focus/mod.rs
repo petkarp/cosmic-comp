@@ -36,6 +36,7 @@ use self::target::{KeyboardFocusTarget, WindowGroup};
 use super::{SeatExt, grabs::SeatMoveGrabState, layout::floating::FloatingLayout};
 
 mod order;
+pub(super) use order::fullscreen_hides_layers;
 pub mod target;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

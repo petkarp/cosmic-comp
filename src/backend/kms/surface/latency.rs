@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Opt-in per-output KMS trace. All timestamps use CLOCK_MONOTONIC.
 //! Correlate presented_ns and sequence with wp_presentation feedback.
+use crate::backend::redraw::{Batch, Sources};
 use smithay::{
+    backend::renderer::element::{Element, Id},
     backend::renderer::utils::{CommitCounter, DamageSnapshot},
+    output::Output,
     utils::{Buffer, Clock, Monotonic},
+    utils::{Physical, Rectangle},
 };
 use std::{
     env,
@@ -17,7 +21,7 @@ use std::{
 
 // Limit disk use even if the diagnostic variable is left enabled.
 const MAX_FRAMES: usize = 36_000;
-const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct";
+const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits";
 
 #[derive(Default, Debug)]
 pub(super) struct Sample {
@@ -44,6 +48,11 @@ pub(super) struct Sample {
     pub fullscreen: bool,
     pub overlay_allowed: bool,
     pub primary_direct: bool,
+    pub animations: bool,
+    pub sources: Option<Batch>,
+    cursor_plane: bool,
+    cursor_changed: bool,
+    overlays_changed: bool,
 
     target: u64,
     presented: u64,
@@ -66,7 +75,7 @@ impl Sample {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.sequence,
             self.scheduled,
             self.planned,
@@ -96,6 +105,13 @@ impl Sample {
             self.fullscreen as u8,
             self.overlay_allowed as u8,
             self.primary_direct as u8,
+            self.cursor_plane as u8,
+            self.cursor_changed as u8,
+            self.overlays_changed as u8,
+            self.animations as u8,
+            self.sources.is_some() as u8,
+            self.sources.as_ref().unwrap_or(&Batch::default()),
+            self.sources.as_ref().map_or(0, |batch| batch.overflow),
         )
     }
 }
@@ -104,7 +120,19 @@ pub(super) fn ns(time: impl Into<Duration>) -> u64 {
     time.into().as_nanos() as u64
 }
 
+#[derive(PartialEq)]
+struct Plane(Id, CommitCounter, Rectangle<i32, Physical>);
+
+#[derive(Default)]
+struct Planes {
+    cursor: Option<Plane>,
+    overlays: Vec<Plane>,
+}
+
 pub(super) struct Trace {
+    pub sources: Option<Sources>,
+    presented_planes: Planes,
+    pending_planes: Planes,
     tx: SyncSender<Sample>,
     pub frame: Sample,
     last_primary: Option<CommitCounter>,
@@ -113,7 +141,8 @@ pub(super) struct Trace {
 }
 
 impl Trace {
-    pub fn new(output: &str) -> Option<Self> {
+    pub fn new(display: &Output) -> Option<Self> {
+        let output = display.name();
         if env::var_os("COSMIC_KMS_TRACE")?.as_encoded_bytes() != b"1" {
             return None;
         }
@@ -149,11 +178,23 @@ impl Trace {
             .ok()?;
         Some(Self {
             tx,
+            sources: Sources::new(display),
+            presented_planes: Planes::default(),
+            pending_planes: Planes::default(),
             frame: Sample::default(),
             last_primary: None,
             remaining: MAX_FRAMES,
             dropped: 0,
         })
+    }
+
+    pub fn record_planes<E: Element>(&mut self, cursor: Option<&E>, overlays: &[&E], scale: f64) {
+        let plane = |e: &E| Plane(e.id().clone(), e.current_commit(), e.geometry(scale.into()));
+        self.pending_planes.cursor = cursor.map(plane);
+        self.pending_planes.overlays.clear();
+        self.pending_planes
+            .overlays
+            .extend(overlays.iter().copied().map(plane));
     }
 
     // A cursor-only update can reuse the previous damage snapshot. Only
@@ -186,6 +227,12 @@ impl Trace {
         callback: Duration,
         hw_clock: bool,
     ) -> bool {
+        // Compare with the last *presented* frame, not an empty or rejected attempt.
+        self.frame.cursor_plane = self.pending_planes.cursor.is_some();
+        self.frame.cursor_changed = self.presented_planes.cursor != self.pending_planes.cursor;
+        self.frame.overlays_changed =
+            self.presented_planes.overlays != self.pending_planes.overlays;
+        std::mem::swap(&mut self.pending_planes, &mut self.presented_planes);
         let frame = Sample {
             sequence,
             target: ns(target),
@@ -213,6 +260,9 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(1);
         let mut trace = Trace {
             tx,
+            sources: None,
+            presented_planes: Planes::default(),
+            pending_planes: Planes::default(),
             frame: Sample::default(),
             last_primary: None,
             remaining: 3,
@@ -231,10 +281,55 @@ mod tests {
     }
 
     #[test]
+    fn cursor_and_overlay_changes_follow_presentations() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut trace = Trace {
+            tx,
+            sources: None,
+            presented_planes: Planes::default(),
+            pending_planes: Planes::default(),
+            frame: Sample::default(),
+            last_primary: None,
+            remaining: 5,
+            dropped: 0,
+        };
+        let cursor = Id::new();
+        let overlay = Id::new();
+        let plane = |id: &Id, x| {
+            Plane(
+                id.clone(),
+                CommitCounter::default(),
+                Rectangle::new((x, 0).into(), (10, 10).into()),
+            )
+        };
+        for (i, (x, changed, overlay_changed)) in [
+            (0, true, true),
+            (0, false, false),
+            (1, true, false),
+            (1, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            trace.pending_planes.cursor = Some(plane(&cursor, x));
+            trace.pending_planes.overlays = vec![plane(&overlay, (i == 3) as i32)];
+            let t = Duration::ZERO;
+            trace.present(i as u32, t, t, t, true);
+            let row = rx.recv().unwrap();
+            assert!(row.cursor_plane);
+            assert_eq!(row.cursor_changed, changed);
+            assert_eq!(row.overlays_changed, overlay_changed);
+        }
+    }
+
+    #[test]
     fn trace_bounds_and_backpressure() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut trace = Trace {
             tx,
+            sources: None,
+            presented_planes: Planes::default(),
+            pending_planes: Planes::default(),
             frame: Sample::default(),
             last_primary: None,
             remaining: 2,
@@ -253,7 +348,7 @@ mod tests {
         assert_eq!(row.trim().split(',').count(), HEADER.split(',').count());
         assert_eq!(
             row.trim(),
-            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0"
+            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0"
         );
     }
 }

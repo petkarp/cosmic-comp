@@ -9,6 +9,7 @@ use cosmic_settings_daemon_config::greeter;
 use smithay::reexports::{calloop::EventLoop, wayland_server::DisplayHandle};
 use tracing::{info, warn};
 
+pub(crate) mod redraw;
 pub mod render;
 
 pub mod kms;

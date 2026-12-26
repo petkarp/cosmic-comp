@@ -42,6 +42,7 @@ pub struct WinitState {
     // The winit backend currently has no notion of multiple windows
     pub backend: WinitGraphicsBackend<GlowRenderer>,
     output: Output,
+    sources: Option<super::redraw::Sources>,
     damage_tracker: OutputDamageTracker,
     screen_filter_state: ScreenFilterStorage,
 }
@@ -68,6 +69,11 @@ impl WinitState {
             &state.event_loop_handle,
         ) {
             Ok(RenderOutputResult { damage, states, .. }) => {
+                if let Some(sources) = &self.sources {
+                    let commits = sources.take();
+                    tracing::info!(target: "cosmic_redraw", clients = %commits, overflow = commits.overflow,
+                        damaged = damage.is_some(), "nested render");
+                }
                 std::mem::drop(fb);
                 self.backend
                     .submit(damage.map(|x| x.as_slice()))
@@ -217,6 +223,7 @@ pub fn init_backend(
     state.backend = BackendData::Winit(WinitState {
         backend,
         output: output.clone(),
+        sources: super::redraw::Sources::new(&output),
         damage_tracker: OutputDamageTracker::from_output(&output),
         screen_filter_state: ScreenFilterStorage::default(),
     });

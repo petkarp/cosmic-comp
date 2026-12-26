@@ -67,6 +67,50 @@ pub fn render_input_order<R: Default + 'static>(
     }
 }
 
+// Keep scheduling and composition in agreement about which layers are hidden.
+fn fullscreen_visibility(shell: &Shell, output: &Output, workspace: &Workspace) -> (bool, bool) {
+    let seat = shell.seats.last_active();
+    let fullscreen = workspace.get_fullscreen(seat);
+    let is_active_workspace = seat.focused_output().is_some_and(|output| {
+        shell
+            .active_space(&output)
+            .is_some_and(|w| w.handle == workspace.handle)
+    });
+    let focus_stack_is_valid_fullscreen = workspace
+        .focus_stack
+        .get(seat)
+        .last()
+        .zip(fullscreen)
+        .is_some_and(|(target, fullscreen)| target == &fullscreen.surface);
+    let overview_is_open = workspace_overview_is_open(output);
+    let has_focused_fullscreen = if is_active_workspace {
+        let current_focus = seat.get_keyboard().unwrap().current_focus();
+        matches!(current_focus, Some(KeyboardFocusTarget::Fullscreen(_)))
+            || (current_focus.is_none() && focus_stack_is_valid_fullscreen && !overview_is_open)
+    } else {
+        focus_stack_is_valid_fullscreen && !overview_is_open
+    };
+    let has_fullscreen = fullscreen.is_some() && !overview_is_open;
+
+    (has_focused_fullscreen, has_fullscreen)
+}
+
+pub(crate) fn fullscreen_hides_layers(shell: &Shell, output: &Output) -> bool {
+    let Some(set) = shell.workspaces.sets.get(output) else {
+        return false;
+    };
+    if set.previously_active.is_some() || shell.session_lock.is_some() {
+        return false;
+    }
+    let Some(workspace) = shell.active_space(output) else {
+        return false;
+    };
+    if workspace.renders_mapped_windows(shell.seats.last_active()) {
+        return false;
+    }
+    fullscreen_visibility(shell, output, workspace) == (true, true)
+}
+
 fn render_input_order_internal<R: 'static>(
     shell: &Shell,
     output: &Output,
@@ -205,29 +249,7 @@ fn render_input_order_internal<R: 'static>(
 
     // this is more hacky than I would like..
     let seat = shell.seats.last_active();
-    let fullscreen = workspace.get_fullscreen(seat);
-    let is_active_workspace = seat.focused_output().is_some_and(|output| {
-        shell
-            .active_space(&output)
-            .is_some_and(|w| w.handle == workspace.handle)
-    });
-    let focus_stack_is_valid_fullscreen = workspace
-        .focus_stack
-        .get(seat)
-        .last()
-        .zip(fullscreen)
-        .is_some_and(|(target, fullscreen)| target == &fullscreen.surface);
-    let overview_is_open = workspace_overview_is_open(output);
-    let has_focused_fullscreen = if is_active_workspace {
-        let current_focus = seat.get_keyboard().unwrap().current_focus();
-        matches!(current_focus, Some(KeyboardFocusTarget::Fullscreen(_)))
-            || (current_focus.is_none()
-                && focus_stack_is_valid_fullscreen
-                && !workspace_overview_is_open(output))
-    } else {
-        focus_stack_is_valid_fullscreen && !overview_is_open
-    };
-    let has_fullscreen = fullscreen.is_some() && !overview_is_open;
+    let (has_focused_fullscreen, has_fullscreen) = fullscreen_visibility(shell, output, workspace);
 
     let (previous, current_offset) = match previous.as_ref() {
         Some((previous, previous_idx, start)) => {

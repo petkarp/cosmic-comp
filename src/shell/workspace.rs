@@ -1592,6 +1592,22 @@ impl Workspace {
         self.remove_fullscreen_at(idx)
     }
 
+    // Use the same visibility rule for scheduling, windows and their popups.
+    // A transitioning fullscreen still exposes the windows underneath.
+    pub(super) fn renders_mapped_windows(&self, seat: &Seat<State>) -> bool {
+        !matches!(
+            self.focus_stack.get(seat).last(),
+            Some(FocusTarget::Fullscreen(_))
+        ) || self
+            .fullscreen_surfaces
+            .iter()
+            .any(FullscreenSurface::is_animating)
+            || self
+                .fullscreen_surfaces
+                .iter()
+                .all(|f| !f.alive() || f.ended_at.is_some())
+    }
+
     pub fn get_fullscreen(&self, seat: &Seat<State>) -> Option<&FullscreenSurface> {
         let stack = self.focus_stack.get(seat);
         stack
@@ -1923,17 +1939,7 @@ impl Workspace {
             };
         }
 
-        let any_fullscreen_animating = self
-            .fullscreen_surfaces
-            .iter()
-            .any(|f| f.start_at.is_some() || f.ended_at.is_some());
-        if !matches!(focused, Some(FocusTarget::Fullscreen(_)))
-            || any_fullscreen_animating
-            || self
-                .fullscreen_surfaces
-                .iter()
-                .all(|f| !f.alive() || f.ended_at.is_some())
-        {
+        if self.renders_mapped_windows(last_active_seat) {
             if !self.closing.is_empty() && matches!(overview.0, OverviewMode::None) {
                 for animation in self.closing.iter().rev() {
                     animation.draw(
@@ -2080,7 +2086,6 @@ impl Workspace {
         };
 
         // Render popups for the top (most recently focused) fullscreen
-        let focus_stack = self.focus_stack.get(last_active_seat);
         let top_fullscreen = self.get_fullscreen(last_active_seat);
 
         if let Some(fullscreen) = top_fullscreen {
@@ -2101,17 +2106,7 @@ impl Workspace {
             );
         }
 
-        let any_fullscreen_animating = self
-            .fullscreen_surfaces
-            .iter()
-            .any(|f| f.start_at.is_some() || f.ended_at.is_some());
-        if !matches!(focus_stack.last(), Some(FocusTarget::Fullscreen(_)))
-            || any_fullscreen_animating
-            || self
-                .fullscreen_surfaces
-                .iter()
-                .all(|f| !f.alive() || f.ended_at.is_some())
-        {
+        if self.renders_mapped_windows(last_active_seat) {
             // floating surfaces
             let alpha = overview.0.floating_alpha();
 
