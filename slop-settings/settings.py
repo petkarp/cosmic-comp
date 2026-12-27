@@ -104,16 +104,20 @@ class Settings(Adw.PreferencesWindow):
         self.low = spin(
             g, "Stay in Battery mode below (%)", policy.threshold(), 5, 80, 5
         )
-        self.low.connect("notify::value", self.save_threshold)
+        self.low.connect("notify::value", self.save_threshold, "low_percent")
+        self.core = spin(
+            g, "Boost when one core reaches (%)", policy.core_threshold(), 60, 100, 5
+        )
+        self.core.connect("notify::value", self.save_threshold, "core_percent")
         g = group(page, "How it adapts")
         for name, detail in [
             (
                 "Battery",
-                "Default when unplugged. Also used after one minute at 25% CPU or less.",
+                "Default when unplugged. Also used after one minute at 25% CPU or less with no busy core.",
             ),
             (
                 "Balanced",
-                "Used after 20 seconds at 55% CPU or more, above the low battery threshold.",
+                "Used above the low battery threshold after two 10-second samples at 55% total CPU or the single-core threshold.",
             ),
             (
                 "Plugged in",
@@ -152,9 +156,9 @@ class Settings(Adw.PreferencesWindow):
             row.handler_unblock_by_func(self.change_policy)
             self.notice(str(exc))
 
-    def save_threshold(self, row, *_):
+    def save_threshold(self, row, spec, key):
         try:
-            motion.atomic(policy.ROOT / "low_percent", f"{round(row.get_value())}\n")
+            motion.atomic(policy.ROOT / key, f"{round(row.get_value())}\n")
         except OSError as exc:
             self.notice(str(exc))
 

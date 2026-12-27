@@ -9,16 +9,23 @@ run `systemctl --user disable --now cosmic-slop-power.service`.
 ## Power
 
 The controller is designed for a single laptop battery, System76 Power,
-systemd and logind. It samples aggregate CPU utilization every ten seconds.
-On battery, two consecutive samples at 55% or above select Balanced. Six
-samples at 25% or below switch back to Battery. At or below the configured
+systemd and logind. It listens for UPower source changes and logind
+resume events. While plugged in it skips CPU sampling and checks the supply
+every two minutes in case an event was missed. On battery it reads CPU
+counters every ten seconds. Two consecutive samples with either 55% total
+utilization or a busy logical CPU select Balanced. The busiest CPU may
+change between samples. Set the single-core threshold in Power (default
+90%, range 60–100%, stored in `core_percent`). Six samples at 25% aggregate
+or below with no busy core return to Battery. At or below the configured
 charge threshold (default 25%), Battery takes priority. A manual profile
 change pauses automation until AC reconnects. Reconnecting AC or stopping
 the controller restores the previous profile unless overridden. The controller
 attempts to restore display and keyboard brightness after profile changes.
 Profile checks reuse a D-Bus connection to the System76 daemon. Only profile
 changes invoke the System76 CLI. The controller leaves Intel watt limits and
-charging thresholds to the platform.
+charging thresholds to the platform. A warning identifies the first Intel
+policy whose maximum is below its reported hardware limit during managed
+Balanced or Performance operation. It leaves external limits alone.
 
 ## Dock and animations
 

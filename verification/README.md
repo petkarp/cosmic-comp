@@ -144,3 +144,17 @@ per output. A quiet display can still have other GPU workloads running.
 Compare idle wait and late submission counts on identical traces.
 It holds recorded arrival times, presentation times and CPU costs fixed.
 It cannot model changes to GPU completion, batching, FPS or input latency.
+
+## Adaptive power
+
+From the repository root, run the adaptive profile model with TLC.
+
+```sh
+java -cp target/formal/tla2tools.jar tlc2.TLC -workers 1 -metadir target/formal/Adaptive verification/Adaptive
+```
+
+The model covers three initial profiles, manual overrides observed between
+samples, plugging in, idle and high load, a busy core, low charge and events
+without a CPU sample. It assumes successful profile changes. It checks the
+decision rules independently of signal delivery and the daemon's sysfs writes.
+The Python tests in `slop-settings` also exercise simulated UPower events.

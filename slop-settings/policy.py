@@ -160,10 +160,50 @@ def profile(target=None):
     return target
 
 
-def cpu():
-    with open("/proc/stat") as f:
-        ticks = list(map(int, f.readline().split()[1:9]))
-    return sum(ticks), sum(ticks[3:5])
+def core_threshold():
+    try:
+        return max(60, min(100, int((ROOT / "core_percent").read_text())))
+    except (OSError, ValueError):
+        return 90
+
+
+def cpu(path=Path("/proc/stat")):
+    samples = {}
+    with path.open() as stream:
+        for line in stream:
+            name, *fields = line.split()
+            if not name.startswith("cpu"):
+                break
+            ticks = list(map(int, fields[:8]))
+            samples[name] = sum(ticks), sum(ticks[3:5])
+    return samples
+
+
+def utilization(old, new):
+    rates = {}
+    for key in old.keys() & new.keys():
+        total, idle = (a - b for a, b in zip(new[key], old[key]))
+        if total > 0 and 0 <= idle <= total:
+            rates[key] = (total - idle) / total
+    aggregate = rates.pop("cpu", None)
+    return aggregate, max(rates.values(), default=0)
+
+
+def limit_warning(current, root=Path("/sys/devices/system/cpu/cpufreq")):
+    # Read only. Lower bounds may be intentional firmware or user limits.
+    if current not in ("Balanced", "Performance"):
+        return ""
+    for directory in root.glob("policy[0-9]*"):
+        try:
+            if (directory / "scaling_driver").read_text().strip() != "intel_pstate":
+                continue
+            ceiling = int((directory / "scaling_max_freq").read_text())
+            maximum = int((directory / "cpuinfo_max_freq").read_text())
+            if ceiling < maximum:
+                return f" · {directory.name} limited to {ceiling / 1e6:.2f} GHz"
+        except (ValueError, OSError):
+            continue
+    return ""
 
 
 @dataclass
@@ -175,7 +215,7 @@ class Policy:
     quiet: int = 0
     boost: bool = False
 
-    def choose(self, unplugged, percent, load, current, low):
+    def choose(self, unplugged, percent, load, current, low, peak=0, core_limit=90):
         if self.last and current != self.last:
             self.manual = True
         if not unplugged:
@@ -186,8 +226,10 @@ class Policy:
             return current
         # Ten-second intervals. Require sustained load and use a longer
         # release period so a brief compiler or page load won't oscillate.
-        self.busy = self.busy + 1 if load >= 0.55 else 0
-        self.quiet = self.quiet + 1 if load <= 0.25 else 0
+        if load is not None:
+            hot = peak >= core_limit / 100
+            self.busy = min(2, self.busy + 1) if load >= 0.55 or hot else 0
+            self.quiet = min(6, self.quiet + 1) if load <= 0.25 and not hot else 0
         if percent <= low:
             self.boost = False
             self.busy = 0
@@ -205,44 +247,98 @@ def report(text):
 
 
 def run():
-    from threading import Event
+    from gi.repository import Gio, GLib
 
-    stop = Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    loop = GLib.MainLoop()
     policy = Policy()
     old = None
-    try:
-        while not stop.is_set():
-            try:
+    timer = None
+
+    def update():
+        nonlocal policy, old, timer
+        timer = None
+        delay = 10
+        try:
+            unplugged, percent = source()
+            if unplugged:
                 new = cpu()
-                load = (
-                    1 - (new[1] - old[1]) / max(1, new[0] - old[0])
-                    if old is not None and new[0] > old[0]
-                    else 0
-                )
+                load, peak = utilization(old or {}, new)
                 old = new
-                unplugged, percent = source()
-                if not unplugged and not policy.original:
-                    report("Plugged in · waiting for battery use")
+            else:
+                old = None
+                load, peak = None, 0
+            if not unplugged and not policy.original:
+                report("Plugged in · waiting for battery use")
+                delay = 120
+            else:
+                current = profile()
+                target = policy.choose(
+                    unplugged,
+                    percent,
+                    load,
+                    current,
+                    threshold(),
+                    peak,
+                    core_threshold(),
+                )
+                if target != current:
+                    profile(target)
+                policy.last = target
+                if not unplugged:
+                    policy = Policy()
+                    report("Plugged in · " + target + limit_warning(target))
+                    delay = 120
+                elif policy.manual:
+                    report("Manual override · " + current)
                 else:
-                    current = profile()
-                    target = policy.choose(
-                        unplugged, percent, load, current, threshold()
-                    )
-                    if target != current:
-                        profile(target)
-                    policy.last = target
-                    if not unplugged:
-                        policy = Policy()
-                        report("Plugged in · " + target)
-                    elif policy.manual:
-                        report("Manual override · " + current)
-                    else:
-                        report("On battery · " + target)
-            except (OSError, ValueError, subprocess.SubprocessError) as err:
-                report("Paused · " + str(err))
-            stop.wait(10)
+                    report("On battery · " + target + limit_warning(target))
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            old = None
+            report("Paused · " + str(err))
+        timer = GLib.timeout_add_seconds(delay, update)
+        return GLib.SOURCE_REMOVE
+
+    def wake(*args):
+        nonlocal old, timer
+        # Coalesce source changes and discard CPU time spanning suspend or AC.
+        old = None
+        if timer is not None:
+            GLib.source_remove(timer)
+        timer = GLib.timeout_add(350, update)
+
+    def changed(bus, sender, path, interface, name, params):
+        _, props, invalid = params.unpack()
+        if "OnBattery" in props or "OnBattery" in invalid:
+            wake()
+
+    def sleeping(bus, sender, path, interface, name, params):
+        if not params.unpack()[0]:
+            wake()
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    bus.signal_subscribe(
+        "org.freedesktop.UPower",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+        Gio.DBusSignalFlags.NONE,
+        changed,
+    )
+    bus.signal_subscribe(
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        sleeping,
+    )
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    try:
+        update()
+        loop.run()
     finally:
         if (
             policy.original
