@@ -2,10 +2,20 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from latency import draw_summary, effective_target, idle_summary, key, rows, stage, stage_times
+from latency import draw_summary, effective_target, idle_summary, key, pending_flip, rows, stage, stage_times
 
 
 class LatencyTests(unittest.TestCase):
+    def test_pending_flip_requires_consecutive_frames(self):
+        previous = dict(sequence=2**32-1, submitted_ns=5, callback_ns=10, dropped=1)
+        frame = dict(sequence=0, scheduled_ns=11, dropped=1)
+        probe = dict(commit_ns=8)
+        self.assertTrue(pending_flip(probe, frame, previous))
+        for change in (dict(sequence=1), dict(dropped=2), dict(scheduled_ns=9)):
+            self.assertFalse(pending_flip(probe, frame | change, previous))
+        for commit in (4, 10, 11):
+            self.assertFalse(pending_flip(dict(commit_ns=commit), frame, previous))
+
     def test_optional_attribution_is_ignored(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'trace.csv'

@@ -145,6 +145,30 @@ Compare idle wait and late submission counts on identical traces.
 It holds recorded arrival times, presentation times and CPU costs fixed.
 It cannot model changes to GPU completion, batching, FPS or input latency.
 
+### Short-gap batching experiment
+
+Enable only for a named output with `COSMIC_KMS_BATCH_OUTPUT=DP-5`.
+Omit the variable for baseline behavior. The experiment keeps the vblank
+target and allows a longer wait after a skipped refresh, through four
+periods after the previous presentation. It skips forced redraws and
+requests carrying input timestamps. VRR, NVIDIA, pressure mode and slow
+recent submissions retain the existing schedule. Newly arriving input
+can still encounter a timer that was queued before the input arrived.
+
+Compare the following on the same captured external display stream.
+
+```sh
+target/formal/replay 16667778 < "$TRACE"
+target/formal/replay 16667778 --batch < "$TRACE"
+```
+
+The optional flag exercises the timing calculation. Replay omits the
+live force and input exclusions and does not reconstruct reduced-effects
+mode. It cannot establish how many additional commits would join a frame.
+Use the latency probe with the matching KMS trace to check median and
+p95 commit latency, prior pending flips, and late presentations before
+enabling the experiment for regular use.
+
 ## Adaptive power
 
 From the repository root, run the adaptive profile model with TLC.

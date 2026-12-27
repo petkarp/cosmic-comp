@@ -38,6 +38,8 @@ struct Harness {
     shell: Desktop,
     frame_callback_seq: u32,
     retry_at_estimated_vblank: bool,
+    #[cfg(candidate)]
+    queued_wakeup: Option<()>,
     renders: usize,
 }
 
@@ -95,6 +97,8 @@ fn main() {
         frame_callback_seq: 0,
         renders: 0,
         retry_at_estimated_vblank: false,
+        #[cfg(candidate)]
+        queued_wakeup: None,
         timings: Timings {
             refresh_interval_ns: NonZeroU64::new(period.as_nanos() as u64),
             min_refresh_interval_ns: NonZeroU64::new(33_333_333),

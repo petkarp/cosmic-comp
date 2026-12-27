@@ -99,6 +99,12 @@ Pass `--by-idle` to group results by full refresh intervals from the prior
 probe presentation to the next commit. Other clients can update the screen
 during that time. The groups measure probe activity, not GPU sleep.
 
+The pending-flip count is a subset of samples taking more than one refresh.
+It requires a consecutive, undropped trace where the previous frame was
+already submitted at probe commit and its callback had not arrived. These
+samples can overlap the stage breakdown. A queued frame can limit when
+the compositor can accept new work even if rendering is fast.
+
 Append the matching trace file as a second argument to the Python command to
 join presentations by DRM sequence and monotonic presentation time. The probe
 varies the submission phase and idle interval for 192 updates after one warmup.

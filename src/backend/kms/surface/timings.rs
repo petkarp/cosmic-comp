@@ -404,6 +404,49 @@ impl Timings {
         (target, wait)
     }
 
+    // A very early submission can strand later commits behind a pending flip.
+    // Experiment only on the selected fixed-refresh output. Keep the target,
+    // a full recent peak cost and at least 5 ms for jitter and GPU completion.
+    pub fn batch_delay(&self, now: Duration, target: Duration, wait: Duration) -> Duration {
+        let period = self.refresh_interval();
+        if self.vrr
+            || self.vendor == Some(0x10de)
+            || self.reduce_effects()
+            || period.is_zero()
+            || wait.is_zero()
+            || self.previous_frames.len() < SAMPLE_TIME_WINDOW
+        {
+            return wait;
+        }
+        // Preserve continuous frames and cold GPU wakeups. Only group short
+        // bursts after a skipped refresh, outside the vblank jitter window.
+        let last: Duration = self
+            .previous_frames
+            .back()
+            .unwrap()
+            .presentation_presented
+            .into();
+        let gap = now.saturating_sub(last);
+        let jitter = (period / 16).min(Duration::from_micros(750));
+        if gap < period + jitter || gap > period * 4 {
+            return wait;
+        }
+        let peak = self
+            .previous_frames
+            .iter()
+            .rev()
+            .take(SAMPLE_TIME_WINDOW)
+            .map(Frame::submit_time)
+            .max()
+            .unwrap_or_default();
+        if peak > period / 5 {
+            return wait;
+        }
+        let reserve = peak + Duration::from_millis(5) + self.extra_margin;
+        let available = target.saturating_sub(now).saturating_sub(reserve);
+        wait.max(available.min(period * 3 / 8))
+    }
+
     // Limit the total wait from input to scheduled work on the next client
     // update. Do not disturb pending timers or change presentation targets.
     pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
@@ -702,6 +745,39 @@ mod tests {
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn batching_keeps_deadline_reserve_and_pressure_fallbacks() {
+        let ms = Duration::from_millis;
+        let mut t = fixed_refresh();
+        let now = ms(100);
+        assert_eq!(t.batch_delay(now, ms(116), ms(2)), ms(2));
+        for _ in 0..5 {
+            t.previous_frames.push_back(Frame {
+                render_start: ms(62).into(),
+                presentation_submitted: ms(64).into(),
+                presentation_presented: ms(68).into(),
+                render_duration_elements: Duration::ZERO,
+                render_duration_draw: ms(2),
+            });
+        }
+        assert_eq!(t.batch_delay(ms(68), ms(84), ms(4)), ms(4));
+        assert_eq!(t.batch_delay(ms(148), ms(164), ms(2)), ms(2));
+        assert_eq!(t.batch_delay(now, ms(116), ms(2)), ms(6));
+        assert_eq!(t.batch_delay(now, ms(110), ms(2)), ms(3));
+        assert_eq!(t.batch_delay(now, ms(116), Duration::ZERO), Duration::ZERO);
+        assert_eq!(t.batch_delay(now, ms(116), ms(8)), ms(8));
+        t.extra_margin = ms(1);
+        assert_eq!(t.batch_delay(now, ms(110), ms(2)), ms(2));
+        t.set_vrr(true);
+        assert_eq!(t.batch_delay(now, ms(116), ms(2)), ms(2));
+        t.set_vrr(false);
+        t.budget.reduced = true;
+        assert_eq!(t.batch_delay(now, ms(116), ms(2)), ms(2));
+        t.budget.reduced = false;
+        t.previous_frames.front_mut().unwrap().render_start = ms(60).into();
+        assert_eq!(t.batch_delay(now, ms(116), ms(2)), ms(2));
     }
 
     #[test]

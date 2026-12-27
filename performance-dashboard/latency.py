@@ -76,6 +76,14 @@ def draw_summary(frames):
                    f'{sum(t > 4 for t in times)} over 4 ms')
 
 
+def pending_flip(probe, frame, previous):
+    """Was the previous submission still pending when this client committed?"""
+    return bool(previous and previous['dropped'] == frame['dropped']
+                and (frame['sequence'] - previous['sequence']) % (1 << 32) == 1
+                and previous['submitted_ns'] <= probe['commit_ns'] < previous['callback_ns']
+                and previous['callback_ns'] <= frame['scheduled_ns'])
+
+
 def stage_times(frame):
     """Elapsed times within a frame. A target timestamp is not a GPU fence."""
     pairs = [
@@ -131,7 +139,7 @@ def main():
     draws = []
     counts = Counter()
     durations = {}
-    missed = matched = after_target = stale = post = 0
+    missed = matched = after_target = stale = post = pending = 0
     for prev, r in zip(probe, probe[1:]):
         period = r['refresh_ns']
         interval = (r['sequence'] - prev['sequence']) % (1 << 32)
@@ -159,6 +167,7 @@ def main():
         if target and frame['presented_ns'] > target + period // 2:
             after_target += 1
         if extra:
+            pending += pending_flip(r, frame, previous)
             counts[stage(frame, r['presented_ns'] - extra * period)] += 1
     print(probe[0]['output'], f'{len(latencies)} samples, median {median(latencies):.2f} ms, '
           f'p95 {sorted(latencies)[int(.95 * len(latencies))]:.2f} ms, {missed} beyond one refresh')
@@ -171,6 +180,7 @@ def main():
         print(f'{matched} matched, {stale} stale targets, {after_target} late after correction, {post} postprocessed')
         print(f'{len(waits)} explicit waits, peak {max(waits, default=0):.3f} ms, '
               f'peak queue call {max(queue):.3f} ms')
+        print(f'{pending} beyond one refresh with a prior flip pending at client commit')
         for label, count in counts.most_common():
             print(count, label)
         for label, samples in durations.items():

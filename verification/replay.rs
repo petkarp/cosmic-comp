@@ -6,6 +6,7 @@ include!(env!("TIMINGS_RS"));
 fn main() {
     use std::io::BufRead;
     let interval: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
+    let batch = std::env::args().nth(2).as_deref() == Some("--batch");
     let ns = Duration::from_nanos;
     let mut t = Timings {
         refresh_interval_ns: Some(NonZeroU64::new(interval).unwrap()),
@@ -28,6 +29,7 @@ fn main() {
         let v: Vec<u64> = line
             .unwrap()
             .split(',')
+            .take(16) // Later columns can include nonnumeric client attribution.
             .map(|s| s.parse().unwrap())
             .collect();
         assert!(v.len() >= 16);
@@ -42,6 +44,7 @@ fn main() {
             continue;
         }
         let (target, wait) = t.next_frame(now);
+        let wait = if batch { t.batch_delay(now, target, wait) } else { wait };
         // Keep the observed dispatch lag and submission cost. No simulated
         // change to subsequent event arrival or actual presentation times.
         let submitted = now + wait + ns(v[9] - v[2]);

@@ -1065,9 +1065,20 @@ impl SurfaceThreadState {
 
         let now = self.clock.now().into();
         let (estimated_presentation, wait) = self.timings.next_frame(now);
-        let render_start = self
-            .timings
-            .input_delay(now, super::take_input(&self.output), wait);
+        static BATCH_OUTPUT: std::sync::LazyLock<Option<String>> =
+            std::sync::LazyLock::new(|| std::env::var("COSMIC_KMS_BATCH_OUTPUT").ok());
+        let input = super::take_input(&self.output);
+        let wait = if !force
+            && input.is_zero()
+            && BATCH_OUTPUT
+                .as_ref()
+                .is_some_and(|name| *name == self.output.name())
+        {
+            self.timings.batch_delay(now, estimated_presentation, wait)
+        } else {
+            wait
+        };
+        let render_start = self.timings.input_delay(now, input, wait);
         // An immediate redraw has no planned sleep to compensate for.
         let planned_start = (!render_start.is_zero()).then_some(now + render_start);
 
