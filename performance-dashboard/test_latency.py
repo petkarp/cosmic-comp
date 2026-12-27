@@ -1,9 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
-from latency import draw_summary, effective_target, idle_summary, key, stage
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from latency import draw_summary, effective_target, idle_summary, key, rows, stage, stage_times
 
 
 class LatencyTests(unittest.TestCase):
+    def test_optional_attribution_is_ignored(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'trace.csv'
+            path.write_text('sequence,client_commits,hw_clock\n1,,1\n2,42:3,1\n')
+            self.assertEqual(list(rows(path)), [dict(sequence=i, hw_clock=1) for i in (1, 2)])
+            path.write_text('sequence,client_commits,hw_clock\n1,,broken\n')
+            with self.assertRaises(ValueError):
+                list(rows(path))
+
+    def test_stage_times_skip_missing_and_reversed_timestamps(self):
+        frame = dict(scheduled_ns=1, planned_ns=1000001, start_ns=900000,
+                     queue_ns=4000000, submitted_ns=4500000, sync_start_ns=0)
+        self.assertEqual(dict(stage_times(frame)), {'planned wait': 1.0, 'queue call': 0.5})
+
     def test_idle_uses_observed_gaps_and_skips_warmup(self):
         rows = [dict(presented_ns=0),
                 dict(commit_ns=19_000_000, presented_ns=20_000_000, refresh_ns=10_000_000),

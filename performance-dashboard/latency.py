@@ -11,7 +11,10 @@ from statistics import median
 def rows(path):
     with path.open() as stream:
         for record in csv.DictReader(stream):
-            yield {k: v if k == 'output' else int(v) for k, v in record.items()}
+            # The optional attribution field is empty or a list of PID:count
+            # pairs. Neither is required to match presentation timestamps.
+            yield {k: v if k == 'output' else int(v)
+                   for k, v in record.items() if k != 'client_commits'}
 
 
 def key(row):
@@ -73,6 +76,23 @@ def draw_summary(frames):
                    f'{sum(t > 4 for t in times)} over 4 ms')
 
 
+def stage_times(frame):
+    """Elapsed times within a frame. A target timestamp is not a GPU fence."""
+    pairs = [
+        ('planned wait', 'scheduled_ns', 'planned_ns'),
+        ('dispatch lag', 'planned_ns', 'start_ns'),
+        ('renderer acquisition', 'start_ns', 'renderer_ns'),
+        ('scene preparation', 'renderer_ns', 'elements_ns'),
+        ('render frame', 'render_ns', 'draw_ns'),
+        ('explicit sync', 'sync_start_ns', 'queue_ns'),
+        ('queue call', 'queue_ns', 'submitted_ns'),
+        ('submission to presentation', 'submitted_ns', 'presented_ns'),
+    ]
+    for label, start, end in pairs:
+        if frame.get(start, 0) > 0 and frame.get(end, 0) >= frame[start]:
+            yield label, (frame[end] - frame[start]) / 1e6
+
+
 def idle_summary(probe):
     """Use actual idle periods so a late client wakeup is counted correctly."""
     buckets = {}
@@ -110,6 +130,7 @@ def main():
     latencies, waits, queue = [], [], []
     draws = []
     counts = Counter()
+    durations = {}
     missed = matched = after_target = stale = post = 0
     for prev, r in zip(probe, probe[1:]):
         period = r['refresh_ns']
@@ -125,6 +146,8 @@ def main():
         if not frame:
             continue
         matched += 1
+        for label, duration in stage_times(frame):
+            durations.setdefault(label, []).append(duration)
         if frame.get('render_ns'):
             draws.append(frame)
         post += frame['postprocess']
@@ -150,6 +173,10 @@ def main():
               f'peak queue call {max(queue):.3f} ms')
         for label, count in counts.most_common():
             print(count, label)
+        for label, samples in durations.items():
+            samples.sort()
+            print(f'{label} ({len(samples)}): median {median(samples):.2f} ms, '
+                  f'p95 {samples[int(.95 * len(samples))]:.2f} ms')
         for summary in draw_summary(draws):
             print(summary)
 
