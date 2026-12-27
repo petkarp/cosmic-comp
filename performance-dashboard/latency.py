@@ -73,10 +73,29 @@ def draw_summary(frames):
                    f'{sum(t > 4 for t in times)} over 4 ms')
 
 
+def idle_summary(probe):
+    """Use actual idle periods so a late client wakeup is counted correctly."""
+    buckets = {}
+    for previous, row in zip(probe, probe[1:]):
+        period = row['refresh_ns']
+        idle = (row['commit_ns'] - previous['presented_ns']) // period
+        elapsed = row['presented_ns'] - row['commit_ns']
+        buckets.setdefault(idle, []).append((elapsed / 1e6, elapsed >= period))
+    for idle, values in sorted(buckets.items()):
+        times = sorted(t for t, _ in values)
+        count = len(times)
+        late = sum(over for _, over in values)
+        yield (f'Idle intervals since prior presentation = {idle}: {count} samples, '
+               f'median {median(times):.2f} ms, p95 {times[int(.95 * count)]:.2f} ms, '
+               f'{late} beyond one refresh')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('probe', type=Path)
     parser.add_argument('trace', nargs='?', type=Path)
+    parser.add_argument('--by-idle', action='store_true',
+                        help='group latency by time since the previous probe presentation')
     args = parser.parse_args()
     probe = list(rows(args.probe))
     if len(probe) != 193 or len({r['output'] for r in probe}) != 1:
@@ -120,6 +139,9 @@ def main():
             counts[stage(frame, r['presented_ns'] - extra * period)] += 1
     print(probe[0]['output'], f'{len(latencies)} samples, median {median(latencies):.2f} ms, '
           f'p95 {sorted(latencies)[int(.95 * len(latencies))]:.2f} ms, {missed} beyond one refresh')
+    if args.by_idle:
+        for line in idle_summary(probe):
+            print(line)
     if args.trace:
         if not matched:
             parser.error('no matching presentation timestamps and sequences')

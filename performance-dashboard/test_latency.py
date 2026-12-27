@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
-from latency import draw_summary, effective_target, key, stage
+from latency import draw_summary, effective_target, idle_summary, key, stage
 
 
 class LatencyTests(unittest.TestCase):
+    def test_idle_uses_observed_gaps_and_skips_warmup(self):
+        rows = [dict(presented_ns=0),
+                dict(commit_ns=19_000_000, presented_ns=20_000_000, refresh_ns=10_000_000),
+                dict(commit_ns=60_000_000, presented_ns=70_000_000, refresh_ns=10_000_000)]
+        first, second = idle_summary(rows)
+        self.assertIn('Idle intervals since prior presentation = 1', first)
+        self.assertIn('median 1.00 ms', first)
+        self.assertIn('Idle intervals since prior presentation = 4', second)
+        self.assertIn('1 beyond one refresh', second)
+
     def test_deadline_locations(self):
         frame = dict(scheduled_ns=10, planned_ns=20, start_ns=30, renderer_ns=40,
                      elements_ns=50, draw_ns=60, sync_start_ns=70, queue_ns=80,

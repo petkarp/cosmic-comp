@@ -95,6 +95,10 @@ timeout 35 target/dashboard/probe --latency DP-5 > target/dashboard/dp5.csv
 python3 performance-dashboard/latency.py target/dashboard/dp5.csv
 ```
 
+Pass `--by-idle` to group results by full refresh intervals from the prior
+probe presentation to the next commit. Other clients can update the screen
+during that time. The groups measure probe activity, not GPU sleep.
+
 Append the matching trace file as a second argument to the Python command to
 join presentations by DRM sequence and monotonic presentation time. The probe
 varies the submission phase and idle interval for 192 updates after one warmup.
