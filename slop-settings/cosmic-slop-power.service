@@ -1,0 +1,13 @@
+[Unit]
+Description=COSMIC SLOP adaptive battery profiles
+PartOf=graphical-session.target
+After=dbus.service
+
+[Service]
+ExecStart=/usr/bin/python3 "%h/.local/lib/cosmic-slop/policy.py"
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=graphical-session.target
