@@ -21,10 +21,13 @@ use std::{
 
 // Limit disk use even if the diagnostic variable is left enabled.
 const MAX_FRAMES: usize = 36_000;
-const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits";
+const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits,redraw_calls,render_attempts,empty_frames,empty_wall_ns,seat_hide_reason,seat_image_hidden";
 
 #[derive(Default, Debug)]
 pub(super) struct Sample {
+    work: Work,
+    pub hide_reason: u8,
+    pub image_hidden: bool,
     pub scheduled: u64,
     pub planned: u64,
     pub start: u64,
@@ -75,7 +78,7 @@ impl Sample {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.sequence,
             self.scheduled,
             self.planned,
@@ -112,6 +115,12 @@ impl Sample {
             self.sources.is_some() as u8,
             self.sources.as_ref().unwrap_or(&Batch::default()),
             self.sources.as_ref().map_or(0, |batch| batch.overflow),
+            self.work.calls,
+            self.work.attempts,
+            self.work.empty,
+            self.work.empty_ns,
+            self.hide_reason,
+            self.image_hidden as u8,
         )
     }
 }
@@ -129,7 +138,17 @@ struct Planes {
     overlays: Vec<Plane>,
 }
 
+/// Cumulative per-output counters survive empty frames and trace backpressure.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Work {
+    pub calls: u64,
+    pub attempts: u64,
+    pub empty: u64,
+    pub empty_ns: u64,
+}
+
 pub(super) struct Trace {
+    pub work: Work,
     pub sources: Option<Sources>,
     presented_planes: Planes,
     pending_planes: Planes,
@@ -179,6 +198,7 @@ impl Trace {
         Some(Self {
             tx,
             sources: Sources::new(display),
+            work: Work::default(),
             presented_planes: Planes::default(),
             pending_planes: Planes::default(),
             frame: Sample::default(),
@@ -239,6 +259,7 @@ impl Trace {
             presented: ns(presented),
             callback: ns(callback),
             hw_clock,
+            work: self.work,
             dropped: self.dropped,
             ..std::mem::take(&mut self.frame)
         };
@@ -261,6 +282,7 @@ mod tests {
         let mut trace = Trace {
             tx,
             sources: None,
+            work: Work::default(),
             presented_planes: Planes::default(),
             pending_planes: Planes::default(),
             frame: Sample::default(),
@@ -286,6 +308,7 @@ mod tests {
         let mut trace = Trace {
             tx,
             sources: None,
+            work: Work::default(),
             presented_planes: Planes::default(),
             pending_planes: Planes::default(),
             frame: Sample::default(),
@@ -328,6 +351,7 @@ mod tests {
         let mut trace = Trace {
             tx,
             sources: None,
+            work: Work::default(),
             presented_planes: Planes::default(),
             pending_planes: Planes::default(),
             frame: Sample::default(),
@@ -338,17 +362,19 @@ mod tests {
         let t = Duration::from_micros(4);
         trace.frame.sync_start = 23;
         assert!(trace.present(1, t, t, t, true));
+        trace.work.empty = 4;
         assert!(trace.present(2, t, t, t, true));
         assert_eq!(rx.recv().unwrap().sync_start, 23);
         assert!(!trace.present(3, t, t, t, false));
         let sample = rx.recv().unwrap();
+        assert_eq!(sample.work.empty, 4);
         let mut csv = Vec::new();
         sample.write(&mut csv).unwrap();
         let row = String::from_utf8(csv).unwrap();
         assert_eq!(row.trim().split(',').count(), HEADER.split(',').count());
         assert_eq!(
             row.trim(),
-            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0"
+            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,0,0,4,0,0,0"
         );
     }
 }

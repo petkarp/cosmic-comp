@@ -980,6 +980,59 @@ fn fullscreen_focused(seat: &Seat<State>) -> bool {
     )
 }
 
+/// The keyboard lock can still be held during focus_changed. Recheck the
+/// final focus after dispatch, including transient focus changes on a grab.
+pub fn check_idle_visibility(state: &State, seat: &Seat<State>) {
+    let Some(cursor) = seat.user_data().get::<CursorState>() else {
+        return;
+    };
+    if cursor.lock().unwrap().hidden != Some(HideReason::Idle) {
+        return;
+    }
+    let seat = seat.clone();
+    state.common.event_loop_handle.insert_idle(move |state| {
+        let fullscreen = fullscreen_focused(&seat);
+        let config = state.common.config.cosmic_conf.cursor_hide;
+        {
+            let mut cursor = seat
+                .user_data()
+                .get::<CursorState>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            let decision = config.resolve(cursor.last_pointer_activity.elapsed(), fullscreen);
+            if !reveal_on_exit(cursor.hidden, fullscreen, decision) {
+                return;
+            }
+            cursor.hidden = None;
+        }
+        tracing::debug!(target:"cosmic_visibility", "fullscreen idle hide cleared");
+        refresh_idle_timer(state, &seat);
+        redraw_cursor(state);
+    });
+}
+
+fn reveal_on_exit(hidden: Option<HideReason>, fullscreen: bool, decision: HideDecision) -> bool {
+    hidden == Some(HideReason::Idle) && !fullscreen && !matches!(decision, HideDecision::Hide)
+}
+
+/// Snapshot of the active seat. The client can independently request an invisible cursor.
+pub(crate) fn trace_visibility(seat: &Seat<State>) -> (u8, bool) {
+    let hidden = seat
+        .user_data()
+        .get::<CursorState>()
+        .and_then(|c| c.lock().unwrap().hidden);
+    (
+        match hidden {
+            None => 0,
+            Some(HideReason::Idle) => 1,
+            Some(HideReason::Typing) => 2,
+            Some(HideReason::Touch) => 3,
+        },
+        matches!(seat.cursor_image_status(), CursorImageStatus::Hidden),
+    )
+}
+
 fn on_idle_timer(state: &mut State, seat: &Seat<State>) -> TimeoutAction {
     let config = state.common.config.cosmic_conf.cursor_hide;
     let fullscreen = fullscreen_focused(seat);
@@ -1038,6 +1091,11 @@ fn hide_cursor(state: &mut State, seat: &Seat<State>, reason: HideReason) {
         }
         inner.hidden = Some(reason);
     }
+    tracing::debug!(target:"cosmic_visibility", ?reason, "cursor hidden");
+    redraw_cursor(state);
+}
+
+fn redraw_cursor(state: &mut State) {
     let outputs: Vec<_> = state.common.shell.read().outputs().cloned().collect();
     for output in outputs {
         state.backend.schedule_render(&output);
@@ -1046,6 +1104,23 @@ fn hide_cursor(state: &mut State, seat: &Seat<State>, reason: HideReason) {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn fullscreen_exit_respects_other_cursor_policies() {
+        use super::{HideDecision::*, reveal_on_exit};
+        let idle = Some(HideReason::Idle);
+        assert!(reveal_on_exit(idle, false, Drop));
+        assert!(reveal_on_exit(
+            idle,
+            false,
+            RearmAfter(std::time::Duration::from_secs(2))
+        ));
+        assert!(!reveal_on_exit(idle, false, Hide));
+        assert!(!reveal_on_exit(idle, true, Drop));
+        for reason in [None, Some(HideReason::Typing), Some(HideReason::Touch)] {
+            assert!(!reveal_on_exit(reason, false, Drop));
+        }
+    }
+
     use super::{HideReason, Image, PointerEventKind, xcursor_frame_index};
 
     #[test]

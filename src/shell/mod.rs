@@ -5383,6 +5383,11 @@ impl Shell {
             toplevel_enter_output(&window, &output);
             toplevel_enter_workspace(&window, &workspace.handle);
 
+            // Only a tile removed from this very workspace can cover its
+            // neighbors. A fullscreen move to another output still reflows.
+            if workspace.handle == handle && matches!(state, WorkspaceRestoreData::Tiling(_)) {
+                workspace.tiling_layer.hold_for_fullscreen(&window);
+            }
             workspace.map_fullscreen(
                 &window,
                 &seat,

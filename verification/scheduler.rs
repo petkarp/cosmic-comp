@@ -10,8 +10,8 @@ struct Desktop;
 
 // The timer harness has no physical input source.
 #[cfg(candidate)]
-fn take_input(_: &Desktop) -> Duration {
-    Duration::ZERO
+fn take_input(_: &Desktop) -> (Duration, Duration) {
+    (Duration::ZERO, Duration::ZERO)
 }
 
 impl Desktop {
@@ -26,7 +26,13 @@ impl Desktop {
     }
 }
 
+#[derive(Default)]
+struct TestWork {
+    calls: u64,
+}
+
 struct Harness {
+    trace: Option<TestTrace>,
     timings: Timings,
     clock: Clock<Monotonic>,
     state: QueueState,
@@ -95,6 +101,7 @@ fn main() {
         shell: Desktop,
         mirroring: None,
         frame_callback_seq: 0,
+        trace: None,
         renders: 0,
         retry_at_estimated_vblank: false,
         #[cfg(candidate)]

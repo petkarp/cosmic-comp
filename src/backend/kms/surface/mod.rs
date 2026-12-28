@@ -1039,6 +1039,9 @@ impl SurfaceThreadState {
     }
 
     fn queue_redraw(&mut self, force: bool) {
+        if let Some(trace) = &mut self.trace {
+            trace.work.calls += 1;
+        }
         let Some(_compositor) = self.compositor.as_mut() else {
             return;
         };
@@ -1067,9 +1070,10 @@ impl SurfaceThreadState {
         let (estimated_presentation, wait) = self.timings.next_frame(now);
         static BATCH_OUTPUT: std::sync::LazyLock<Option<String>> =
             std::sync::LazyLock::new(|| std::env::var("COSMIC_KMS_BATCH_OUTPUT").ok());
-        let input = super::take_input(&self.output);
+        let (input, motion) = super::take_input(&self.output);
         let wait = if !force
             && input.is_zero()
+            && motion.is_zero()
             && BATCH_OUTPUT
                 .as_ref()
                 .is_some_and(|name| *name == self.output.name())
@@ -1078,7 +1082,13 @@ impl SurfaceThreadState {
         } else {
             wait
         };
-        let render_start = self.timings.input_delay(now, input, wait);
+        let render_start = if !force && input.is_zero() && !motion.is_zero() {
+            self.timings
+                .motion_delay(now, estimated_presentation, motion, wait)
+        } else {
+            self.timings
+                .input_delay(now, if input.is_zero() { motion } else { input }, wait)
+        };
         // An immediate redraw has no planned sleep to compensate for.
         let planned_start = (!render_start.is_zero()).then_some(now + render_start);
 
@@ -1146,6 +1156,7 @@ impl SurfaceThreadState {
         };
 
         if let Some(trace) = &mut self.trace {
+            trace.work.attempts += 1;
             trace.frame = latency::Sample::begin(scheduled, planned_start, self.clock.now().into());
         }
         let render_node = render_node_for_output(
@@ -1184,6 +1195,8 @@ impl SurfaceThreadState {
             let animations_going = shell.animations_going_on(output);
             if let Some(trace) = &mut self.trace {
                 trace.frame.animations = animations_going;
+                (trace.frame.hide_reason, trace.frame.image_hidden) =
+                    crate::backend::render::cursor::trace_visibility(shell.seats.last_active());
                 trace.frame.sources = trace.sources.as_ref().map(|sources| sources.take());
             }
             if let Some((_, workspace)) = shell.workspaces.active(output) {
@@ -1563,6 +1576,11 @@ impl SurfaceThreadState {
                         self.timings.submitted_for_presentation(&self.clock);
                         if let Some(trace) = &mut self.trace {
                             trace.frame.submitted = latency::ns(self.clock.now());
+                            if x.is_err() {
+                                trace.work.empty += 1;
+                                trace.work.empty_ns +=
+                                    trace.frame.submitted.saturating_sub(trace.frame.start);
+                            }
                         }
 
                         // Update `state` after `queue_frame`, before any early return from errors

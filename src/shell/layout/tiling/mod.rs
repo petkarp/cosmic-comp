@@ -249,6 +249,23 @@ struct SplitPreview {
     image: Arc<crate::shell::transition::Snapshot>,
 }
 
+#[derive(Debug, Clone)]
+enum Vacancy {
+    Replacement(Instant, RestoreTilingState),
+    // The owner retains its restore state. No timer or replacement matching
+    // is needed while this workspace is covered by its fullscreen surface.
+    Fullscreen(CosmicSurface),
+}
+
+impl Vacancy {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Replacement(deadline, _) => Some(*deadline),
+            Self::Fullscreen(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct TreeQueue {
     // No dead client or interactive placeholder in the live tree. Only the
@@ -259,7 +276,7 @@ struct TreeQueue {
     pending_resize: Option<Tree<Data>>,
     live_resize: bool,
     pending_drop: Option<(Instant, TargetZone)>,
-    vacancy: Option<(Instant, RestoreTilingState)>,
+    vacancy: Option<Vacancy>,
     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
     animation_start: Option<Instant>,
     origins: HashMap<NodeId, spring::Motion>,
@@ -637,7 +654,7 @@ impl TilingLayout {
         window: CosmicMapped,
         focus: impl Iterator<Item = &'a FocusTarget> + 'a,
     ) {
-        if let Some((deadline, slot)) = self.queue.vacancy.take()
+        if let Some(Vacancy::Replacement(deadline, slot)) = self.queue.vacancy.take()
             && Instant::now() < deadline
         {
             self.remap(window, None, Some(slot), Some(focus));
@@ -702,6 +719,23 @@ impl TilingLayout {
             let strip = if item.horizontal { right.1 } else { bottom.1 };
             (!strip.is_empty()).then_some((item.image.as_ref(), strip, opacity))
         })
+    }
+
+    pub(in crate::shell) fn hold_for_fullscreen(&mut self, surface: &CosmicSurface) {
+        if matches!(self.queue.vacancy, Some(Vacancy::Replacement(..))) {
+            self.queue.vacancy = Some(Vacancy::Fullscreen(surface.clone()));
+        }
+    }
+
+    pub(in crate::shell) fn release_uncovered(
+        &mut self,
+        covered: impl FnOnce(&CosmicSurface) -> bool,
+    ) {
+        if let Some(Vacancy::Fullscreen(owner)) = &self.queue.vacancy
+            && !covered(owner)
+        {
+            self.finish_vacancy();
+        }
     }
 
     fn finish_vacancy(&mut self) {
@@ -1811,7 +1845,8 @@ impl TilingLayout {
                 // Keep surviving client buffers at their existing sizes. Calling
                 // update_positions here would already request a full-width buffer.
                 self.queue.push_tree(tree, None, None);
-                self.queue.vacancy = Some((Instant::now() + delay, slot.clone()));
+                self.queue.vacancy =
+                    Some(Vacancy::Replacement(Instant::now() + delay, slot.clone()));
                 return true;
             }
 
@@ -2708,6 +2743,11 @@ impl TilingLayout {
     }
 
     pub fn recalculate(&mut self) {
+        // Panel visibility may change the work area during fullscreen.
+        // Remap or finish_vacancy will apply the latest zone and gaps.
+        if matches!(self.queue.vacancy, Some(Vacancy::Fullscreen(_))) {
+            return;
+        }
         let gaps = self.gaps();
 
         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
@@ -2770,7 +2810,7 @@ impl TilingLayout {
             .map(|p| p.0);
         hover
             .into_iter()
-            .chain(self.queue.vacancy.as_ref().map(|p| p.0))
+            .chain(self.queue.vacancy.as_ref().and_then(Vacancy::deadline))
             .min()
     }
 
@@ -2808,7 +2848,8 @@ impl TilingLayout {
             .queue
             .vacancy
             .as_ref()
-            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            .and_then(Vacancy::deadline)
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.finish_vacancy();
         }

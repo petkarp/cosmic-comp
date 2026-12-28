@@ -35,9 +35,12 @@ impl SeatHandler for State {
 
     fn focus_changed(
         &mut self,
-        _seat: &smithay::input::Seat<Self>,
-        _focused: Option<&Self::KeyboardFocus>,
+        seat: &smithay::input::Seat<Self>,
+        focused: Option<&Self::KeyboardFocus>,
     ) {
+        if !matches!(focused, Some(KeyboardFocusTarget::Fullscreen(_))) {
+            crate::backend::render::cursor::check_idle_visibility(self, seat);
+        }
     }
 
     fn led_state_changed(&mut self, seat: &smithay::input::Seat<Self>, led_state: LedState) {

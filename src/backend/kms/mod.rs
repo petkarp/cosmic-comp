@@ -67,25 +67,75 @@ pub mod render;
 mod surface;
 
 // Tag the destination without forcing an extra frame before the client commits.
-// Only an event timestamp crosses threads. No key or pointer data is stored.
-#[derive(Default)]
-struct InputStamp(std::sync::atomic::AtomicU64);
+// Keep motion separate only on the experimental output, so a mouse move
+// cannot overwrite a pending keyboard or scroll timestamp. No coordinates
+// or key data cross threads.
+struct InputStamp {
+    input: std::sync::atomic::AtomicU64,
+    motion: Option<std::sync::atomic::AtomicU64>,
+}
+
+fn input_stamp(output: &Output) -> &InputStamp {
+    output.user_data().get_or_insert_threadsafe(|| InputStamp {
+        input: Default::default(),
+        motion: std::env::var("COSMIC_KMS_MOTION_OUTPUT")
+            .ok()
+            .filter(|name| !name.is_empty() && *name == output.name())
+            .map(|_| Default::default()),
+    })
+}
 
 pub(crate) fn note_input(output: &Output, now: Duration) {
-    output
-        .user_data()
-        .get_or_insert_threadsafe(InputStamp::default)
-        .0
+    input_stamp(output)
+        .input
         .store(now.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn take_input(output: &Output) -> Duration {
-    output
-        .user_data()
-        .get::<InputStamp>()
-        .map_or(Duration::ZERO, |stamp| {
-            Duration::from_nanos(stamp.0.swap(0, std::sync::atomic::Ordering::Relaxed))
-        })
+impl InputStamp {
+    fn record_motion(&self, now: Duration, local_only: bool) {
+        // Preserve the original input cap only for local redraws. All-output
+        // motion must leave unselected outputs and pending client input alone.
+        if let Some(value) = self
+            .motion
+            .as_ref()
+            .or_else(|| local_only.then_some(&self.input))
+        {
+            value.store(now.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn note_motion(output: &Output, now: Duration, local_only: bool) {
+    input_stamp(output).record_motion(now, local_only);
+}
+
+#[test]
+fn motion_timing_preserves_global_redraw_and_pending_input() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for selected in [true, false] {
+        let stamp = InputStamp {
+            input: 42.into(),
+            motion: selected.then(Default::default),
+        };
+        stamp.record_motion(Duration::from_nanos(50), false);
+        assert_eq!(stamp.input.load(Relaxed), 42);
+        if let Some(motion) = &stamp.motion {
+            assert_eq!(motion.load(Relaxed), 50);
+        }
+        stamp.record_motion(Duration::from_nanos(60), true);
+        assert_eq!(stamp.input.load(Relaxed), if selected { 42 } else { 60 });
+    }
+}
+
+fn take_input(output: &Output) -> (Duration, Duration) {
+    let Some(stamp) = output.user_data().get::<InputStamp>() else {
+        return Default::default();
+    };
+    let take = |value: &std::sync::atomic::AtomicU64| {
+        Duration::from_nanos(value.swap(0, std::sync::atomic::Ordering::Relaxed))
+    };
+    let motion = stamp.motion.as_ref().map_or(Duration::ZERO, take);
+    (take(&stamp.input), motion)
 }
 use device::*;
 pub(crate) use surface::Surface;

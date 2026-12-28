@@ -244,7 +244,7 @@ fn cursor_motion_respects_both_edges_of_a_move() {
 
 enum InputRedraw {
     All,
-    Pointer(Output),
+    Pointer { output: Output, local_only: bool },
     ClientCommit,
 }
 
@@ -263,17 +263,23 @@ impl State {
         self.dispatch_input_event(event, backend_id, &mut redraw);
         if !virtual_keyboard && let crate::state::BackendData::Kms(kms) = &mut self.backend {
             match redraw {
-                InputRedraw::All => {
-                    for output in self.common.shell.read().outputs() {
-                        kms.schedule_render(output);
+                InputRedraw::All => {}
+                InputRedraw::Pointer { output, local_only } => {
+                    crate::backend::kms::note_motion(
+                        &output,
+                        self.common.clock.now().into(),
+                        local_only,
+                    );
+                    if local_only {
+                        // KMS also schedules any mirrors of this output.
+                        kms.schedule_render(&output);
+                        return;
                     }
                 }
-                // KMS also schedules any mirrors of this output.
-                InputRedraw::Pointer(output) => {
-                    crate::backend::kms::note_input(&output, self.common.clock.now().into());
-                    kms.schedule_render(&output);
-                }
-                InputRedraw::ClientCommit => {}
+                InputRedraw::ClientCommit => return,
+            }
+            for output in self.common.shell.read().outputs() {
+                kms.schedule_render(output);
             }
         }
     }
@@ -781,10 +787,9 @@ impl State {
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();
-                    let local_motion = !grabbed
+                    let same_surface_motion = !grabbed
                         && !pointer_confined
                         && output == current_output
-                        && !self.common.config.cosmic_conf.focus_follows_cursor
                         && matches!((&under, &new_under),
                             (Some((PointerFocusTarget::WlSurface { surface: a, .. }, _)),
                              Some((PointerFocusTarget::WlSurface { surface: b, .. }, _))) if a == b);
@@ -852,23 +857,31 @@ impl State {
                         &seat,
                         position,
                     );
-                    if local_motion
-                        && shell.workspaces.sets.len() > 1
+                    if same_surface_motion
                         && shell.input_redraw_is_local()
                         && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
-                        && let Some(radius) = crate::backend::render::cursor::motion_radius(&seat)
-                        && shell.outputs().filter(|o| **o != output).all(|o| {
-                            // Allow for rounding to physical pixels and back.
-                            let scale = o.current_scale().fractional_scale();
-                            cursor_clear_of_output(
-                                o.geometry(),
-                                original_position,
-                                position,
-                                radius + 2.0 + 2.0 / scale,
-                            )
-                        })
                     {
-                        *redraw = InputRedraw::Pointer(output);
+                        // Focus changes and client cursors can require other outputs
+                        // to redraw. That is independent of when this output samples.
+                        let local_only = !self.common.config.cosmic_conf.focus_follows_cursor
+                            && shell.workspaces.sets.len() > 1
+                            && crate::backend::render::cursor::motion_radius(&seat).is_some_and(
+                                |radius| {
+                                    shell.outputs().filter(|o| **o != output).all(|o| {
+                                        // Allow for rounding to physical pixels and back.
+                                        let scale = o.current_scale().fractional_scale();
+                                        cursor_clear_of_output(
+                                            o.geometry(),
+                                            original_position,
+                                            position,
+                                            radius + 2.0 + 2.0 / scale,
+                                        )
+                                    })
+                                },
+                            );
+                        if local_only || self.common.pointer_focus_state.is_none() {
+                            *redraw = InputRedraw::Pointer { output, local_only };
+                        }
                     }
                 }
             }

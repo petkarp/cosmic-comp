@@ -1,0 +1,51 @@
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -2425,6 +2425,48 @@
+         Ok(frame_reference)
+     }
+
++    /// Check for an unsubmitted partial cursor move without changing the frame.
++    /// Require the same cursor framebuffer, no planes in flight, and no
++    /// primary or overlay update. Never touch a frame already sent to KMS.
++    pub fn is_cursor_move(&self) -> bool {
++        let Some(next) = self.next_frame.as_ref() else {
++            return false;
++        };
++        if self.pending_frame.is_some()
++            || self.queued_frame.is_some()
++            || self.reset_pending
++            || self.surface.commit_pending()
++            || next.kind != PreparedFrameKind::Partial
++            || next.is_empty()
++        {
++            return false;
++        }
++        for (plane, state) in &next.frame.planes {
++            if state.skip {
++                continue;
++            }
++            if !self.planes.cursor.iter().any(|p| *plane == p.handle) {
++                return false;
++            }
++            let Some(buffer) = state.buffer() else {
++                return false;
++            };
++            if self.current_frame.plane_buffer(*plane).map(|b| &b.fb) != Some(&buffer.fb) {
++                return false;
++            }
++        }
++        true
++    }
++
++    /// Discard a cursor move for one later scene sample.
++    pub fn discard_cursor_move(&mut self) -> bool {
++        if !self.is_cursor_move() {
++            return false;
++        }
++        self.next_frame = None;
++        true
++    }
++
+     /// Queues the current frame for scan-out.
+     ///
+     /// If `render_frame` has not been called prior to this function or returned no damage

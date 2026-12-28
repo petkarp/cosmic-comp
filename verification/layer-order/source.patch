@@ -1,0 +1,97 @@
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -636,44 +636,60 @@
+                 .override_default_tex_program(self.render_shader.clone(), self.uniforms.clone());
+             // The noise shader hashes interpolated UVs. Keep the same quad
+             // as a full redraw so rounding cannot change the noise pattern.
+-            let clip = match (coverage, damage.as_slice()) {
+-                (Some(full), [part])
+-                    if self.region.len() == 1
+-                        && matches!(
+-                            frame.transformation(),
+-                            Transform::Normal | Transform::Flipped180
+-                        )
+-                        && full.size.h == part.size.h
+-                        && full.size.w != part.size.w =>
+-                {
+-                    let gl_frame = BorrowMut::<GlesFrame>::borrow_mut(
+-                        <R as AsGlowRenderer>::glow_frame_mut(frame),
+-                    );
+-                    let size = gl_frame.output_size();
+-                    gl_frame
+-                        .with_context(|gl| unsafe {
+-                            gl.Scissor(dst.loc.x + part.loc.x, 0, part.size.w, size.h);
+-                        })
+-                        .map_err(R::from_gles_error)?;
+-                    Some((full, size))
+-                }
+-                _ => None,
++            let transform = frame.transformation();
++            let clip = coverage.filter(|full| {
++                self.region.len() == 1
++                    && matches!(transform, Transform::Normal | Transform::Flipped180)
++                    && !damage.is_empty()
++                    && damage.as_slice() != std::slice::from_ref(full)
++            });
++            let mut reset = None;
++            let result = if let Some(full) = clip {
++                // Inserting an overlay can split the panel into several damage
++                // rectangles. Scissor each while keeping the noise UVs fixed.
++                let size = BorrowMut::<GlesFrame>::borrow_mut(
++                    <R as AsGlowRenderer>::glow_frame_mut(frame),
++                )
++                .output_size();
++                reset = Some(size);
++                damage.iter().try_for_each(|part| {
++                    let x = dst.loc.x + part.loc.x;
++                    let mut y = dst.loc.y + part.loc.y;
++                    if transform == Transform::Flipped180 {
++                        y = size.h - y - part.size.h;
++                    }
++                    BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(
++                        frame,
++                    ))
++                    .with_context(|gl| unsafe {
++                        gl.Scissor(x, y, part.size.w, part.size.h);
++                    })
++                    .map_err(R::from_gles_error)?;
++                    frame.render_texture_from_to(
++                        tex,
++                        src,
++                        dst,
++                        std::slice::from_ref(&full),
++                        opaque_regions,
++                        Transform::Normal,
++                        1.0,
++                    )
++                })
++            } else {
++                frame.render_texture_from_to(
++                    tex,
++                    src,
++                    dst,
++                    &damage,
++                    opaque_regions,
++                    Transform::Normal,
++                    1.0,
++                )
+             };
+-            let result = frame.render_texture_from_to(
+-                tex,
+-                src,
+-                dst,
+-                clip.as_ref()
+-                    .map(|(full, _)| std::slice::from_ref(full))
+-                    .unwrap_or(&damage),
+-                opaque_regions,
+-                Transform::Normal,
+-                1.0,
+-            );
+             let gl_frame =
+                 BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame));
+             gl_frame.clear_tex_program_override();
+-            if let Some((_, size)) = clip {
++            if let Some(size) = reset {
+                 gl_frame
+                     .with_context(|gl| unsafe {
+                         gl.Scissor(0, 0, size.w, size.h);

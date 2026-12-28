@@ -447,6 +447,57 @@ impl Timings {
         wait.max(available.min(period * 3 / 8))
     }
 
+    // A continuous pointer stream can otherwise submit a cursor flip before
+    // the client has responded to motion. Sample nearer the same vblank,
+    // leaving time for a full draw if the client joins the cursor update.
+    pub fn motion_delay(
+        &self,
+        now: Duration,
+        target: Duration,
+        motion: Duration,
+        wait: Duration,
+    ) -> Duration {
+        let normal = self.input_delay(now, motion, wait);
+        let period = self.refresh_interval();
+        if self.vrr
+            || self.vendor == Some(0x10de)
+            || self.reduce_effects()
+            || !self.extra_margin.is_zero()
+            || period.is_zero()
+            || wait.is_zero()
+            || motion.is_zero()
+            || motion > now
+            || now - motion >= period / 2
+            || self.previous_frames.len() < SAMPLE_TIME_WINDOW
+        {
+            return normal;
+        }
+        let last: Duration = self
+            .previous_frames
+            .back()
+            .unwrap()
+            .presentation_presented
+            .into();
+        if now.abs_diff(last) > (period / 16).min(Duration::from_micros(750)) {
+            return normal;
+        }
+        let peak = self
+            .previous_frames
+            .iter()
+            .rev()
+            .take(SAMPLE_TIME_WINDOW)
+            .map(Frame::submit_time)
+            .max()
+            .unwrap_or_default();
+        if peak > period / 5 {
+            return normal;
+        }
+        let available = target
+            .saturating_sub(now)
+            .saturating_sub(peak + Duration::from_millis(6));
+        normal.max(available.min((period / 2).saturating_sub(now - motion)))
+    }
+
     // Limit the total wait from input to scheduled work on the next client
     // update. Do not disturb pending timers or change presentation targets.
     pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
@@ -745,6 +796,39 @@ mod tests {
             pending_frame: None,
             previous_frames: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn motion_groups_only_warm_frames_with_deadline_room() {
+        let ms = Duration::from_millis;
+        let mut t = fixed_refresh();
+        let delay =
+            |t: &Timings, age: u64, wait| t.motion_delay(ms(100), ms(116), ms(100 - age), ms(wait));
+        assert_eq!(delay(&t, 2, 4), ms(2));
+        for n in 0..5 {
+            let at = ms(36 + n * 16);
+            t.previous_frames.push_back(Frame {
+                render_start: (at - ms(4)).into(),
+                presentation_submitted: (at - ms(2)).into(),
+                presentation_presented: at.into(),
+                render_duration_elements: Duration::ZERO,
+                render_duration_draw: ms(2),
+            });
+        }
+        assert_eq!(delay(&t, 0, 4), ms(8));
+        assert_eq!(delay(&t, 2, 4), ms(6));
+        assert_eq!(delay(&t, 0, 0), ms(0));
+        assert_eq!(delay(&t, 9, 4), ms(0));
+        assert_eq!(t.motion_delay(ms(100), ms(110), ms(100), ms(2)), ms(2));
+        assert_eq!(t.motion_delay(ms(116), ms(132), ms(116), ms(2)), ms(2));
+        t.extra_margin = ms(1);
+        assert_eq!(delay(&t, 2, 4), ms(2));
+        t.extra_margin = Duration::ZERO;
+        t.vendor = Some(0x10de);
+        assert_eq!(delay(&t, 2, 4), ms(2));
+        t.vendor = None;
+        t.set_vrr(true);
+        assert_eq!(delay(&t, 2, 4), ms(4));
     }
 
     #[test]

@@ -169,6 +169,58 @@ Use the latency probe with the matching KMS trace to check median and
 p95 commit latency, prior pending flips, and late presentations before
 enabling the experiment for regular use.
 
+### Pointer motion experiment
+
+Set `COSMIC_KMS_MOTION_OUTPUT=DP-5` for one fixed-refresh output. Leave
+`COSMIC_KMS_BATCH_OUTPUT` unset to isolate this experiment. Pointer motion
+within one Wayland surface near vblank can use up to half a refresh period
+from the most recent motion event. Focus-follows-cursor keeps all-output
+redraws. Pending focus changes on that path skip the experiment. Only
+the selected output receives the experimental timing hint. The extra wait leaves at least 6 ms plus the largest of the
+last five submission costs. Forced redraws, keyboard or scroll timestamps,
+recovery margin, slow submissions, VRR and NVIDIA skip the extension.
+Already queued timers keep their deadline.
+
+`target/formal/replay 16667778 --motion < "$TRACE"` uses the recorded wait
+as its baseline. It treats cursor plane changes as possible local motion
+and estimates event age from the quarter-period cap. It counts additional
+late submissions and submissions crossing the 1 ms reserve with recorded
+costs held fixed. These estimates cannot predict actual pointer latency.
+Compare live runs with similar cursor activity and report quiet periods
+separately. Avoid comparing a moving cursor against a stationary baseline.
+
+### Adaptive frame scheduling
+
+The [adaptive scheduling experiment](adaptive-frames/README.md) tracks
+light and expensive frames separately and tests bounded earlier starts.
+
+### Updates after a display flip
+
+The [post-flip experiment](early-submit/README.md) tests whether a second
+update can join a scheduled redraw without changing its target refresh.
+
+### Relative layer order
+
+The [layer order experiment](layer-order/README.md) checks whether adding a
+small overlay can preserve unchanged layers beneath it.
+
+### Cursor-only submissions
+
+The [cursor-only frame experiment](cursor-merge/README.md) compares a
+resample before KMS submission with a single delayed sample during continued
+pointer motion using isolated COSMIC and Smithay patches.
+
+## Nested compositor benchmark
+
+The [4K comparison](compositor-baseline/README.md) runs Weston kiosk and
+COSMIC under the same headless GL host and reports per-process CPU, Xe
+render activity and estimated submission timing.
+
+## Fullscreen rendering
+
+The [late fullscreen commit check](fullscreen/README.md) delays a synthetic
+client and checks the transition to both native and smaller buffers.
+
 ## Adaptive power
 
 From the repository root, run the adaptive profile model with TLC.

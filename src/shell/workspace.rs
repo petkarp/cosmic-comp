@@ -221,6 +221,8 @@ pub struct FullscreenSurface {
     pub previous_state: Option<FullscreenRestoreState>,
     pub previous_geometry: Option<Rectangle<i32, Local>>,
     start_at: Option<Instant>,
+    // A client may still be displaying its tile after the animation finishes.
+    entry_configure: Option<smithay::utils::Serial>,
     pub ended_at: Option<Instant>,
 }
 
@@ -284,6 +286,23 @@ fn fullscreen_reversal_keeps_position() {
         tile
     );
     assert_eq!(reverse_fullscreen(start, None), start);
+}
+
+fn fullscreen_scale((w, h): (i32, i32), target: (i32, i32)) -> Option<Scale<f64>> {
+    (w > 0 && h > 0 && target != (w, h)).then(|| Scale {
+        x: target.0 as f64 / w as f64,
+        y: target.1 as f64 / h as f64,
+    })
+}
+
+#[test]
+fn fullscreen_handoff_uses_only_nontrivial_transforms() {
+    let output = (1280, 800);
+    let scale = fullscreen_scale((628, 784), output).unwrap();
+    assert_eq!((628.0 * scale.x).round(), 1280.0);
+    assert_eq!((784.0 * scale.y).round(), 800.0);
+    assert!(fullscreen_scale(output, output).is_none());
+    assert!(fullscreen_scale((0, 784), output).is_none());
 }
 
 impl FullscreenSurface {
@@ -653,6 +672,16 @@ impl Workspace {
             self.dirty.store(true, Ordering::SeqCst);
         }
         for f in self.fullscreen_surfaces.iter_mut() {
+            // Stop the animation on time. Hold its final transform without
+            // scheduling more frames until the client commits the configure.
+            if let Some(serial) = f.entry_configure
+                && f.surface.serial_past(&serial)
+            {
+                f.entry_configure = None;
+                if f.start_at.is_none() {
+                    self.dirty.store(true, Ordering::SeqCst);
+                }
+            }
             if let Some(start) = f.start_at.as_ref() {
                 let duration_since = Instant::now().duration_since(*start);
                 if duration_since > FULLSCREEN_ANIMATION_DURATION {
@@ -672,6 +701,14 @@ impl Workspace {
             true
         });
 
+        // Normal fullscreen exit remaps the tile and consumes the vacancy
+        // synchronously. Closing, minimizing or moving it can skip remap.
+        self.tiling_layer.release_uncovered(|owner| {
+            self.fullscreen_surfaces.iter().any(|fs| fs.ended_at.is_none() && &fs.surface == owner)
+                && self.focus_stack.0.keys().any(|seat| {
+                    matches!(self.focus_stack.get(seat).last(), Some(FocusTarget::Fullscreen(s)) if s == owner)
+                })
+        });
         let clients = self.tiling_layer.update_animation_state();
         self.floating_layer.update_animation_state();
         clients
@@ -961,6 +998,9 @@ impl Workspace {
         now: Instant,
     ) -> Rectangle<i32, Local> {
         let Some(start) = fs.start_at.or(fs.ended_at) else {
+            if fs.entry_configure.is_some() {
+                return Rectangle::from_size(self.output.geometry().size.as_local());
+            }
             return self.fullscreen_geometry_for(fs);
         };
         // A configure can change the client buffer midway through the transition.
@@ -1384,6 +1424,7 @@ impl Workspace {
                     previous_state: previous.clone().map(|p| p.previous_state),
                     previous_geometry: previous.map(|p| p.previous_geometry),
                     start_at: None,
+                    entry_configure: None,
                     ended_at: None,
                 });
                 self.dirty.store(true, Ordering::SeqCst);
@@ -1478,7 +1519,7 @@ impl Workspace {
     ) {
         window.set_fullscreen(true);
         window.set_geometry(self.output.geometry(), 0);
-        window.send_configure();
+        let entry_configure = window.send_configure();
         window.output_enter(
             &self.output,
             Rectangle::new(Point::new(0, 0), self.output.geometry().size.as_logical()),
@@ -1504,6 +1545,7 @@ impl Workspace {
             previous_state: restore,
             previous_geometry,
             start_at: Some(start),
+            entry_configure: entry_configure.filter(|_| previous_geometry.is_some()),
             ended_at: None,
         });
     }
@@ -1564,6 +1606,7 @@ impl Workspace {
             focus_stack.retain(|t| t != &surface.surface);
         }
 
+        surface.entry_configure = None;
         surface.ended_at = Some(reverse_fullscreen(Instant::now(), surface.start_at.take()));
 
         Some((
@@ -1878,54 +1921,55 @@ impl Workspace {
         let fullscreen_focused = matches!(focused, Some(FocusTarget::Fullscreen(_)));
 
         let mut fullscreen_elements = SmallVec::<[WorkspaceRenderElement<R>; 2]>::new_const();
-        let mut render_fullscreen =
-            |fullscreen: &FullscreenSurface, renderer: &mut R, output_scale: f64| {
-                let target_geo = self.animated_fullscreen_geometry(fullscreen, frame_time);
-                let render_loc = target_geo
-                    .loc
-                    .as_logical()
-                    .to_physical_precise_round(output_scale);
+        let mut render_fullscreen = |fullscreen: &FullscreenSurface,
+                                     renderer: &mut R,
+                                     output_scale: f64| {
+            let target_geo = self.animated_fullscreen_geometry(fullscreen, frame_time);
+            let render_loc = target_geo
+                .loc
+                .as_logical()
+                .to_physical_precise_round(output_scale);
 
-                let fullscreen_geo = fullscreen.surface.0.geometry();
-                let scale = Scale {
-                    x: target_geo.size.w as f64 / fullscreen_geo.size.w as f64,
-                    y: target_geo.size.h as f64 / fullscreen_geo.size.h as f64,
-                };
-
-                // Only rescale geometry when animating
-                let animation_rescale = |elem| {
-                    if fullscreen.is_animating() {
-                        RescaleRenderElement::from_element(elem, render_loc, scale).into()
-                    } else {
-                        Into::<WorkspaceRenderElement<_>>::into(elem)
-                    }
-                };
-
-                // Resolve stacking before push_render_elements takes surface locks.
-                let on_top = fullscreen_focused
-                    || (fullscreen.ended_at.is_some()
-                        && self.element_for_surface(&fullscreen.surface).is_some());
-                let mut fullscreen_push = |elem: SurfaceRenderElement<R>| {
-                    if on_top {
-                        push(animation_rescale(elem.into()))
-                    } else {
-                        fullscreen_elements.push(animation_rescale(elem.into()))
-                    }
-                };
-                fullscreen.surface.push_render_elements(
-                    renderer,
-                    render_loc,
-                    output_scale.into(),
-                    1.0,
-                    Some(true),
-                    scanout_node,
-                    false,
-                    [0, 0, 0, 0],
-                    0,
-                    &mut fullscreen_push,
-                    None,
-                );
+            // Leave settled frames on the native render / scanout path.
+            let transform = if fullscreen.is_animating() || fullscreen.entry_configure.is_some() {
+                let size = fullscreen.surface.0.geometry().size;
+                fullscreen_scale((size.w, size.h), (target_geo.size.w, target_geo.size.h))
+            } else {
+                None
             };
+            let animation_rescale = |elem| {
+                if let Some(scale) = transform {
+                    RescaleRenderElement::from_element(elem, render_loc, scale).into()
+                } else {
+                    Into::<WorkspaceRenderElement<_>>::into(elem)
+                }
+            };
+
+            // Resolve stacking before push_render_elements takes surface locks.
+            let on_top = fullscreen_focused
+                || (fullscreen.ended_at.is_some()
+                    && self.element_for_surface(&fullscreen.surface).is_some());
+            let mut fullscreen_push = |elem: SurfaceRenderElement<R>| {
+                if on_top {
+                    push(animation_rescale(elem.into()))
+                } else {
+                    fullscreen_elements.push(animation_rescale(elem.into()))
+                }
+            };
+            fullscreen.surface.push_render_elements(
+                renderer,
+                render_loc,
+                output_scale.into(),
+                1.0,
+                Some(true),
+                scanout_node,
+                false,
+                [0, 0, 0, 0],
+                0,
+                &mut fullscreen_push,
+                None,
+            );
+        };
 
         let top_fullscreen = self.get_fullscreen(last_active_seat);
 

@@ -5,6 +5,7 @@ complete output so stale pixels outside the reported damage also fail the test.
 """
 
 import hashlib
+import itertools
 import mmap
 import os
 import socket
@@ -70,6 +71,7 @@ for i, name in enumerate(names):
     send(2, 0, bindings[name], 1, 4 + i)
 # Map the fixed test object IDs to consecutive Wayland client IDs.
 mapping = {i: i for i in range(11)}
+new_id = itertools.count(11)
 raw_send = send
 
 
@@ -78,7 +80,7 @@ def send(obj, op, *args, fd=None):
     if obj in (8, 9, 10, 4, 50, 52, 54, 56, 34, 44, 6, 7, 13, 12) or obj in range(
         52, 92, 2
     ):
-        mapping[a[0]] = len(mapping)
+        mapping[a[0]] = next(new_id)
         a[0] = mapping[a[0]]
     if obj in (9, 10, 7):
         a[1] = mapping[a[1]]
@@ -153,18 +155,27 @@ until(12, [4])
 fd = buf(13, w, h, None)
 pixels = mmap.mmap(fd, w * h * 4, access=mmap.ACCESS_READ)
 for j in range(20):
-    x = [0, 24, 319, 780, 972, 1547, w - 43, 700, w - 43, 0][j % 10]
-    y = 4 if j % 3 else 37
-    for yy in range(y, y + 23):
-        i = 4 * (yy * w + x)
-        base[i : i + 172] = ints(0xFF000000 | ((j + 1) * 746321)) * 43
-    buf(52 + 2 * j, w, h, base)
-    send(20, 1, 53 + 2 * j, 0, 0)
-    if os.getenv("FULL"):
-        send(20, 2, 0, 0, w, h)
+    if os.getenv("LAYER_ORDER"):
+        # Map and destroy a small overlay, alternately crossing the panel
+        # and sitting entirely outside it. Use fresh Wayland IDs each time.
+        if j % 2 == 0:
+            layer(40, 3, 32, 20 if j % 4 else 160, 96, 48)
+        else:
+            send(41, 7)
+            send(40, 0)
     else:
-        send(20, 2, x, y, 43, 23)
-    send(20, 6)
+        x = [0, 24, 319, 780, 972, 1547, w - 43, 700, w - 43, 0][j % 10]
+        y = 4 if j % 3 else 37
+        for yy in range(y, y + 23):
+            i = 4 * (yy * w + x)
+            base[i : i + 172] = ints(0xFF000000 | ((j + 1) * 746321)) * 43
+        buf(52 + 2 * j, w, h, base)
+        send(20, 1, 53 + 2 * j, 0, 0)
+        if os.getenv("FULL"):
+            send(20, 2, 0, 0, w, h)
+        else:
+            send(20, 2, x, y, 43, 23)
+        send(20, 6)
     time.sleep(0.08)
     send(12, 0, 100 + j)
     send(100 + j, 1, 14)

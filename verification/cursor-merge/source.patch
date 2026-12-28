@@ -1,0 +1,382 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -138,6 +138,8 @@
+     vrr_mode: AdaptiveSync,
+     frame_flags: FrameFlags,
+     fullscreen_overlays: bool,
++    predict_cursor: bool,
++    previous_cursor_move: bool,
+     compositor: Option<GbmDrmOutput>,
+
+     state: QueueState,
+@@ -599,6 +601,10 @@
+         active,
+         compositor: None,
+         frame_flags: FrameFlags::DEFAULT,
++        predict_cursor: ["COSMIC_KMS_CURSOR_MERGE_OUTPUT", "COSMIC_KMS_MOTION_OUTPUT"]
++            .iter()
++            .all(|var| std::env::var(var).is_ok_and(|value| value == name)),
++        previous_cursor_move: false,
+         fullscreen_overlays: crate::utils::env::bool_var("COSMIC_FULLSCREEN_OVERLAYS")
+             .unwrap_or(false),
+         vrr_mode: AdaptiveSync::Disabled,
+@@ -703,6 +709,7 @@
+             }
+             Event::Msg(ThreadCommand::DpmsOff) => {
+                 state.queued_wakeup.take();
++                state.previous_cursor_move = false;
+                 if let Some(compositor) = state.compositor.as_mut() {
+                     if let Err(err) = compositor.with_compositor(|c| c.clear()) {
+                         error!("Failed to set DPMS off: {:?}", err);
+@@ -753,6 +760,7 @@
+
+ impl SurfaceThreadState {
+     fn suspend(&mut self, tx: SyncSender<()>) {
++        self.previous_cursor_move = false;
+         self.queued_wakeup.take();
+         self.active.store(false, Ordering::SeqCst);
+         let _ = self.compositor.take();
+@@ -1079,7 +1087,26 @@
+         } else {
+             wait
+         };
+-        let render_start = if !force && input.is_zero() && !motion.is_zero() {
++        // Consume this hint once. A new keyboard/scroll request, forced
++        // redraw or stale motion must follow the normal schedule.
++        let prior = mem::take(&mut self.previous_cursor_move);
++        let prediction = if self.predict_cursor
++            && prior
++            && !force
++            && input.is_zero()
++            && matches!(self.state, QueueState::Idle)
++            && self.mirroring.is_none()
++        {
++            self.timings
++                .cursor_prediction(now, estimated_presentation, motion, wait)
++        } else {
++            None
++        };
++        let render_start = if let Some(delay) = prediction {
++            delay
++        } else if self.predict_cursor {
++            self.timings.input_delay(now, input, wait)
++        } else if !force && input.is_zero() && !motion.is_zero() {
+             self.timings
+                 .motion_delay(now, estimated_presentation, motion, wait)
+         } else {
+@@ -1101,10 +1128,17 @@
+             .loop_handle
+             .insert_source(timer, move |_time, _, state| {
+                 state.queued_wakeup.take();
+-                if let Err(err) = state.redraw(estimated_presentation, planned_start, now) {
++                if let Err(err) = state.redraw(
++                    estimated_presentation,
++                    planned_start,
++                    now,
++                    !force && input.is_zero() && prediction.is_none(),
++                ) {
+                     let name = state.output.name();
+                     warn!(?name, "Failed to submit rendering: {:?}", err);
+                     state.queue_redraw(true);
++                } else if let Some(trace) = &mut state.trace {
++                    trace.frame.cursor_predicted = prediction.is_some();
+                 }
+                 TimeoutAction::Drop
+             })
+@@ -1147,7 +1181,15 @@
+         estimated_presentation: Duration,
+         planned_start: Option<Duration>,
+         scheduled: Duration,
++        allow_cursor_retry: bool,
+     ) -> Result<()> {
++        static OUTPUT: std::sync::LazyLock<Option<String>> =
++            std::sync::LazyLock::new(|| std::env::var("COSMIC_KMS_CURSOR_MERGE_OUTPUT").ok());
++        let retry_start = (allow_cursor_retry
++            && OUTPUT
++                .as_ref()
++                .is_some_and(|name| *name == self.output.name()))
++        .then(|| Duration::from(self.clock.now()));
+         let Some(compositor) = self.compositor.as_mut() else {
+             return Ok(());
+         };
+@@ -1538,6 +1580,59 @@
+
+         match res {
+             Ok(frame_result) => {
++                // No feedback or capture has been consumed for submission yet.
++                // Keep the queued state so new commits join the same timer. The
++                // retry cannot defer again, even under continuous mouse input.
++                if let Some(started) = retry_start
++                    && !frame_result.is_empty
++                    && frame_result.cursor_element.is_some()
++                    && matches!(
++                        &frame_result.primary_element,
++                        PrimaryPlaneElement::Swapchain(_)
++                    )
++                    && frame_result.overlay_elements.is_empty()
++                    && frames.is_empty()
++                    && !has_active_fullscreen
++                    && !animations_going
++                    && !vrr
++                    && self.mirroring.is_none()
++                    && source_output.is_none()
++                    && render_node == self.target_node
++                    && self.trace.as_ref().is_none_or(|t| t.sources.is_none())
++                    && matches!(self.state, QueueState::Queued(_))
++                    && let Some(at) = self.timings.cursor_resample(
++                        self.clock.now().into(),
++                        estimated_presentation,
++                        started,
++                    )
++                    && compositor.with_compositor(|c| c.discard_cursor_move())
++                {
++                    let first_pass = Duration::from(self.clock.now()).saturating_sub(started);
++                    self.timings.discard_current_frame();
++                    let token = self
++                        .loop_handle
++                        .insert_source(
++                            Timer::from_duration(at.saturating_sub(self.clock.now().into())),
++                            move |_, _, state| {
++                                state.queued_wakeup.take();
++                                if let Err(err) =
++                                    state.redraw(estimated_presentation, Some(at), scheduled, false)
++                                {
++                                    warn!("Cursor resample failed: {:?}", err);
++                                    state.queue_redraw(true);
++                                }
++                                if let Some(trace) = &mut state.trace {
++                                    trace.frame.cursor_pass_ns = latency::ns(first_pass);
++                                }
++                                TimeoutAction::Drop
++                            },
++                        )
++                        .map_err(|err| {
++                            anyhow::anyhow!("Failed to arm cursor resample: {:?}", err.error)
++                        })?;
++                    self.state = QueueState::Queued(token);
++                    return Ok(());
++                }
+                 // Most frames have no capture client waiting for presentation.
+                 let (tx, rx) = (!frames.is_empty()).then(std::sync::mpsc::channel).unzip();
+
+@@ -1565,6 +1660,23 @@
+                 if let Some(trace) = &mut self.trace {
+                     trace.frame.queue = latency::ns(self.clock.now());
+                 }
++                // Only a successful cursor-only submission can arm the next frame.
++                let cursor_move = self.predict_cursor
++                    && !frame_result.is_empty
++                    && frame_result.cursor_element.is_some()
++                    && frame_result.overlay_elements.is_empty()
++                    && matches!(
++                        &frame_result.primary_element,
++                        PrimaryPlaneElement::Swapchain(_)
++                    )
++                    && !vrr
++                    && !animations_going
++                    && !has_active_fullscreen
++                    && frames.is_empty()
++                    && self.mirroring.is_none()
++                    && source_output.is_none()
++                    && render_node == self.target_node
++                    && compositor.with_compositor(|c| c.is_cursor_move());
+                 match compositor.queue_frame(feedback) {
+                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
+                         self.timings.submitted_for_presentation(&self.clock);
+@@ -1574,6 +1686,7 @@
+
+                         // Update `state` after `queue_frame`, before any early return from errors
+                         if x.is_ok() {
++                            self.previous_cursor_move = cursor_move;
+                             let new_state = QueueState::WaitingForVBlank {
+                                 redraw_needed: false,
+                             };
+--- a/src/backend/kms/surface/timings.rs
++++ b/src/backend/kms/surface/timings.rs
+@@ -498,6 +498,69 @@
+         normal.max(available.min((period / 2).saturating_sub(now - motion)))
+     }
+
++    // In a cursor train, go straight to the retry deadline. Never
++    // extrapolate across an idle refresh or a slow previous submission.
++    pub fn cursor_prediction(
++        &self,
++        now: Duration,
++        target: Duration,
++        motion: Duration,
++        wait: Duration,
++    ) -> Option<Duration> {
++        let period = self.refresh_interval();
++        let last = self.previous_frames.back()?;
++        if motion.is_zero()
++            || motion > now
++            || now - motion >= period / 2
++            || wait.is_zero()
++            || last.submit_time() > Duration::from_micros(750)
++            || now.abs_diff(last.presentation_presented.into())
++                > (period / 16).min(Duration::from_micros(750))
++        {
++            return None;
++        }
++        let delay = self.cursor_resample(now, target, now)?.checked_sub(now)?;
++        (delay >= wait + Duration::from_millis(1)).then_some(delay)
++    }
++
++    // One extra sample only for cheap, continuous fixed-refresh cursor moves.
++    // Keep at least 6 ms plus recent peak work before the original target.
++    pub fn cursor_resample(
++        &self,
++        now: Duration,
++        target: Duration,
++        started: Duration,
++    ) -> Option<Duration> {
++        let period = self.refresh_interval();
++        if self.vrr
++            || self.vendor == Some(0x10de)
++            || self.reduce_effects()
++            || !self.extra_margin.is_zero()
++            || self.previous_frames.len() < SAMPLE_TIME_WINDOW
++            || period.is_zero()
++            || now < started
++            || now - started > Duration::from_micros(750)
++        {
++            return None;
++        }
++        let last: Duration = self.previous_frames.back()?.presentation_presented.into();
++        if target != last + period {
++            return None;
++        }
++        let peak = self
++            .previous_frames
++            .iter()
++            .rev()
++            .take(SAMPLE_TIME_WINDOW)
++            .map(Frame::submit_time)
++            .max()?;
++        if peak > period / 5 {
++            return None;
++        }
++        let at = target.checked_sub(Duration::from_millis(6) + peak)?;
++        (at >= now + Duration::from_millis(1)).then_some(at)
++    }
++
+     // Limit the total wait from input to scheduled work on the next client
+     // update. Do not disturb pending timers or change presentation targets.
+     pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
+@@ -832,6 +895,61 @@
+     }
+
+     #[test]
++    fn cursor_prediction_requires_fresh_motion_and_a_cheap_previous_frame() {
++        let ms = Duration::from_millis;
++        let mut t = fixed_refresh();
++        let predict = |t: &Timings, age: u64, wait| {
++            t.cursor_prediction(ms(100), ms(116), ms(100 - age), ms(wait))
++        };
++        assert_eq!(predict(&t, 1, 4), None);
++        for n in 0..5 {
++            let at = ms(36 + n * 16);
++            t.previous_frames.push_back(Frame {
++                render_start: (at - ms(3)).into(),
++                presentation_submitted: (at - ms(3) + Duration::from_micros(500)).into(),
++                presentation_presented: at.into(),
++                render_duration_elements: Duration::ZERO,
++                render_duration_draw: Duration::from_micros(500),
++            });
++        }
++        assert_eq!(predict(&t, 1, 4), Some(Duration::from_micros(9500)));
++        assert_eq!(predict(&t, 8, 4), None);
++        assert_eq!(predict(&t, 1, 0), None);
++        assert_eq!(predict(&t, 1, 9), None);
++        assert_eq!(t.cursor_prediction(ms(102), ms(116), ms(101), ms(4)), None);
++        assert_eq!(t.cursor_prediction(ms(100), ms(116), ms(101), ms(4)), None);
++        t.previous_frames.back_mut().unwrap().presentation_submitted = ms(98).into();
++        assert_eq!(predict(&t, 1, 4), None);
++    }
++
++    #[test]
++    fn cursor_retry_requires_cheap_continuous_frames_and_slack() {
++        let ms = Duration::from_millis;
++        let mut t = fixed_refresh();
++        let retry = |t: &Timings| t.cursor_resample(ms(104), ms(116), ms(104));
++        assert_eq!(retry(&t), None);
++        for n in 0..5 {
++            let at = ms(36 + n * 16);
++            t.previous_frames.push_back(Frame {
++                render_start: (at - ms(4)).into(),
++                presentation_submitted: (at - ms(2)).into(),
++                presentation_presented: at.into(),
++                render_duration_elements: Duration::ZERO,
++                render_duration_draw: ms(2),
++            });
++        }
++        assert_eq!(retry(&t), Some(ms(108)));
++        assert_eq!(t.cursor_resample(ms(104), ms(116), ms(103)), None);
++        assert_eq!(t.cursor_resample(ms(108), ms(116), ms(108)), None);
++        assert_eq!(t.cursor_resample(ms(104), ms(132), ms(104)), None);
++        t.extra_margin = ms(1);
++        assert_eq!(retry(&t), None);
++        t.extra_margin = Duration::ZERO;
++        t.set_vrr(true);
++        assert_eq!(retry(&t), None);
++    }
++
++    #[test]
+     fn batching_keeps_deadline_reserve_and_pressure_fallbacks() {
+         let ms = Duration::from_millis;
+         let mut t = fixed_refresh();
+--- a/src/backend/kms/surface/latency.rs
++++ b/src/backend/kms/surface/latency.rs
+@@ -21,7 +21,7 @@
+
+ // Limit disk use even if the diagnostic variable is left enabled.
+ const MAX_FRAMES: usize = 36_000;
+-const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits,redraw_calls,render_attempts,empty_frames,empty_wall_ns,seat_hide_reason,seat_image_hidden";
++const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits,cursor_pass_ns,cursor_predicted,redraw_calls,render_attempts,empty_frames,empty_wall_ns,seat_hide_reason,seat_image_hidden";
+
+ #[derive(Default, Debug)]
+ pub(super) struct Sample {
+@@ -52,6 +52,8 @@
+     pub overlay_allowed: bool,
+     pub primary_direct: bool,
+     pub animations: bool,
++    pub cursor_pass_ns: u64,
++    pub cursor_predicted: bool,
+     pub sources: Option<Batch>,
+     cursor_plane: bool,
+     cursor_changed: bool,
+@@ -78,7 +80,7 @@
+     fn write(&self, out: &mut impl Write) -> io::Result<()> {
+         writeln!(
+             out,
+-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
++            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+             self.sequence,
+             self.scheduled,
+             self.planned,
+@@ -115,6 +117,8 @@
+             self.sources.is_some() as u8,
+             self.sources.as_ref().unwrap_or(&Batch::default()),
+             self.sources.as_ref().map_or(0, |batch| batch.overflow),
++            self.cursor_pass_ns,
++            self.cursor_predicted as u8,
+             self.work.calls,
+             self.work.attempts,
+             self.work.empty,
+@@ -365,6 +369,7 @@
+         trace.work.empty = 4;
+         assert!(trace.present(2, t, t, t, true));
+         assert_eq!(rx.recv().unwrap().sync_start, 23);
++        trace.frame.cursor_pass_ns = 42100;
+         assert!(!trace.present(3, t, t, t, false));
+         let sample = rx.recv().unwrap();
+         assert_eq!(sample.work.empty, 4);
+@@ -374,7 +379,7 @@
+         assert_eq!(row.trim().split(',').count(), HEADER.split(',').count());
+         assert_eq!(
+             row.trim(),
+-            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,0,0,4,0,0,0"
++            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,42100,0,0,0,4,0,0,0"
+         );
+     }
+ }

@@ -1,0 +1,287 @@
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -138,6 +138,8 @@
+     vrr_mode: AdaptiveSync,
+     frame_flags: FrameFlags,
+     fullscreen_overlays: bool,
++    post_flip: bool,
++    previous_composited: bool,
+     predict_cursor: bool,
+     previous_cursor_move: bool,
+     compositor: Option<GbmDrmOutput>,
+@@ -601,6 +603,8 @@
+         active,
+         compositor: None,
+         frame_flags: FrameFlags::DEFAULT,
++        post_flip: std::env::var("COSMIC_KMS_POST_FLIP_OUTPUT").is_ok_and(|value| value == name),
++        previous_composited: false,
+         predict_cursor: ["COSMIC_KMS_CURSOR_MERGE_OUTPUT", "COSMIC_KMS_MOTION_OUTPUT"]
+             .iter()
+             .all(|var| std::env::var(var).is_ok_and(|value| value == name)),
+@@ -709,6 +713,7 @@
+             }
+             Event::Msg(ThreadCommand::DpmsOff) => {
+                 state.queued_wakeup.take();
++                state.previous_composited = false;
+                 state.previous_cursor_move = false;
+                 if let Some(compositor) = state.compositor.as_mut() {
+                     if let Err(err) = compositor.with_compositor(|c| c.clear()) {
+@@ -760,6 +765,7 @@
+
+ impl SurfaceThreadState {
+     fn suspend(&mut self, tx: SyncSender<()>) {
++        self.previous_composited = false;
+         self.previous_cursor_move = false;
+         self.queued_wakeup.take();
+         self.active.store(false, Ordering::SeqCst);
+@@ -892,6 +898,8 @@
+         // finish tracy frame
+         let _ = self.vblank_frame.take();
+
++        let prior = mem::take(&mut self.previous_composited);
++        let mut post_flip = false;
+         // mark last frame completed
+         if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) =
+             compositor.frame_submitted()
+@@ -985,6 +993,7 @@
+
+             self.timings
+                 .presented(clock, &name, estimated_presentation_time);
++            post_flip = prior && presentation_time.is_some();
+
+             for pending_image_copy_data in frames.into_iter().flatten() {
+                 pending_image_copy_data.send_success_when_ready(
+@@ -1014,7 +1023,7 @@
+                 .non_continuous_frame(self.vblank_frame_name);
+             self.vblank_frame = Some(vblank_frame);
+
+-            self.queue_redraw(false);
++            self.schedule_redraw(false, post_flip && redraw_needed);
+         }
+         self.send_frame_callbacks();
+     }
+@@ -1047,6 +1056,10 @@
+     }
+
+     fn queue_redraw(&mut self, force: bool) {
++        self.schedule_redraw(force, false);
++    }
++
++    fn schedule_redraw(&mut self, force: bool, post_flip: bool) {
+         if let Some(trace) = &mut self.trace {
+             trace.work.calls += 1;
+         }
+@@ -1113,6 +1126,23 @@
+             self.timings
+                 .input_delay(now, if input.is_zero() { motion } else { input }, wait)
+         };
++        let original = render_start;
++        let render_start = if post_flip
++            && !force
++            && !prior
++            && prediction.is_none()
++            && input.is_zero()
++            && motion.is_zero()
++            && self.mirroring.is_none()
++            && matches!(self.state, QueueState::Idle)
++            && !self.shell.read().animations_going_on(&self.output)
++        {
++            self.timings
++                .post_flip_wait(now, estimated_presentation, original)
++        } else {
++            original
++        };
++        let extension = render_start.saturating_sub(original);
+         // An immediate redraw has no planned sleep to compensate for.
+         let planned_start = (!render_start.is_zero()).then_some(now + render_start);
+
+@@ -1132,13 +1162,14 @@
+                     estimated_presentation,
+                     planned_start,
+                     now,
+-                    !force && input.is_zero() && prediction.is_none(),
++                    !force && input.is_zero() && prediction.is_none() && extension.is_zero(),
+                 ) {
+                     let name = state.output.name();
+                     warn!(?name, "Failed to submit rendering: {:?}", err);
+                     state.queue_redraw(true);
+                 } else if let Some(trace) = &mut state.trace {
+                     trace.frame.cursor_predicted = prediction.is_some();
++                    trace.frame.post_flip_ns = latency::ns(extension);
+                 }
+                 TimeoutAction::Drop
+             })
+@@ -1677,6 +1708,21 @@
+                     && source_output.is_none()
+                     && render_node == self.target_node
+                     && compositor.with_compositor(|c| c.is_cursor_move());
++                let composited = self.post_flip
++                    && !frame_result.is_empty
++                    && !cursor_move
++                    && !vrr
++                    && !animations_going
++                    && !has_active_fullscreen
++                    && frames.is_empty()
++                    && self.mirroring.is_none()
++                    && source_output.is_none()
++                    && render_node == self.target_node
++                    && frame_result.overlay_elements.is_empty()
++                    && matches!(
++                        &frame_result.primary_element,
++                        PrimaryPlaneElement::Swapchain(_)
++                    );
+                 match compositor.queue_frame(feedback) {
+                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
+                         self.timings.submitted_for_presentation(&self.clock);
+@@ -1686,6 +1732,7 @@
+
+                         // Update `state` after `queue_frame`, before any early return from errors
+                         if x.is_ok() {
++                            self.previous_composited = composited;
+                             self.previous_cursor_move = cursor_move;
+                             let new_state = QueueState::WaitingForVBlank {
+                                 redraw_needed: false,
+--- a/src/backend/kms/surface/timings.rs
++++ b/src/backend/kms/surface/timings.rs
+@@ -561,6 +561,46 @@
+         (at >= now + Duration::from_millis(1)).then_some(at)
+     }
+
++    // When a redraw was requested behind a pending flip, leave the next
++    // scene open briefly. Never change its target or queue another buffer.
++    pub fn post_flip_wait(&self, now: Duration, target: Duration, wait: Duration) -> Duration {
++        let period = self.refresh_interval();
++        if wait.is_zero()
++            || period.is_zero()
++            || self.vrr
++            || self.vendor == Some(0x10de)
++            || self.reduce_effects()
++            || self.previous_frames.len() < SAMPLE_TIME_WINDOW
++        {
++            return wait;
++        }
++        let last = Duration::from(self.previous_frames.back().unwrap().presentation_presented);
++        if now.abs_diff(last) > (period / 16).min(Duration::from_micros(750))
++            || target != last + period
++        {
++            return wait;
++        }
++        let peak = self
++            .previous_frames
++            .iter()
++            .rev()
++            .take(SAMPLE_TIME_WINDOW)
++            .map(Frame::submit_time)
++            .max()
++            .unwrap_or_default();
++        if peak > period / 4 {
++            return wait;
++        }
++        let reserve = Duration::from_millis(6) + peak + self.extra_margin;
++        let available = target.saturating_sub(now).saturating_sub(reserve);
++        let candidate = available.min(period / 2);
++        if candidate >= wait + Duration::from_micros(250) {
++            candidate
++        } else {
++            wait
++        }
++    }
++
+     // Limit the total wait from input to scheduled work on the next client
+     // update. Do not disturb pending timers or change presentation targets.
+     pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
+@@ -862,6 +902,41 @@
+     }
+
+     #[test]
++    fn post_flip_preserves_deadlines_and_recovery() {
++        let ms = Duration::from_millis;
++        let mut t = fixed_refresh();
++        let wait = |t: &Timings| t.post_flip_wait(ms(100), ms(116), ms(4));
++        assert_eq!(wait(&t), ms(4));
++        for n in 0..5 {
++            let at = ms(36 + n * 16);
++            t.previous_frames.push_back(Frame {
++                render_start: (at - ms(5)).into(),
++                render_duration_elements: Duration::ZERO,
++                render_duration_draw: ms(2),
++                presentation_submitted: (at - ms(3)).into(),
++                presentation_presented: at.into(),
++            });
++        }
++        assert_eq!(wait(&t), ms(8));
++        assert_eq!(
++            t.post_flip_wait(ms(100), ms(116), Duration::ZERO),
++            Duration::ZERO
++        );
++        assert_eq!(t.post_flip_wait(ms(102), ms(116), ms(4)), ms(4));
++        assert_eq!(t.post_flip_wait(ms(100), ms(132), ms(4)), ms(4));
++        t.extra_margin = ms(2);
++        assert_eq!(wait(&t), ms(6));
++        t.vendor = Some(0x10de);
++        assert_eq!(wait(&t), ms(4));
++        t.vendor = None;
++        t.set_vrr(true);
++        assert_eq!(wait(&t), ms(4));
++        t.set_vrr(false);
++        t.previous_frames.back_mut().unwrap().render_start = ms(92).into();
++        assert_eq!(wait(&t), ms(4));
++    }
++
++    #[test]
+     fn motion_groups_only_warm_frames_with_deadline_room() {
+         let ms = Duration::from_millis;
+         let mut t = fixed_refresh();
+--- a/src/backend/kms/surface/latency.rs
++++ b/src/backend/kms/surface/latency.rs
+@@ -21,7 +21,7 @@
+
+ // Limit disk use even if the diagnostic variable is left enabled.
+ const MAX_FRAMES: usize = 36_000;
+-const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits,cursor_pass_ns,cursor_predicted,redraw_calls,render_attempts,empty_frames,empty_wall_ns,seat_hide_reason,seat_image_hidden";
++const HEADER: &str = "sequence,scheduled_ns,planned_ns,start_ns,renderer_ns,elements_ns,draw_ns,sync_start_ns,queue_ns,submitted_ns,target_ns,presented_ns,callback_ns,hw_clock,postprocess,dropped,capture_ns,render_ns,capture_count,elements_count,overlays,primary_changed,damage_rects,damage_pixels,blur_count,blur_ns,fullscreen,overlay_allowed,primary_direct,cursor_plane,cursor_changed,overlays_changed,animations,source_trace,client_commits,overflow_commits,cursor_pass_ns,cursor_predicted,post_flip_ns,redraw_calls,render_attempts,empty_frames,empty_wall_ns,seat_hide_reason,seat_image_hidden";
+
+ #[derive(Default, Debug)]
+ pub(super) struct Sample {
+@@ -54,6 +54,7 @@
+     pub animations: bool,
+     pub cursor_pass_ns: u64,
+     pub cursor_predicted: bool,
++    pub post_flip_ns: u64,
+     pub sources: Option<Batch>,
+     cursor_plane: bool,
+     cursor_changed: bool,
+@@ -80,7 +81,7 @@
+     fn write(&self, out: &mut impl Write) -> io::Result<()> {
+         writeln!(
+             out,
+-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
++            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+             self.sequence,
+             self.scheduled,
+             self.planned,
+@@ -119,6 +120,7 @@
+             self.sources.as_ref().map_or(0, |batch| batch.overflow),
+             self.cursor_pass_ns,
+             self.cursor_predicted as u8,
++            self.post_flip_ns,
+             self.work.calls,
+             self.work.attempts,
+             self.work.empty,
+@@ -369,6 +371,7 @@
+         trace.work.empty = 4;
+         assert!(trace.present(2, t, t, t, true));
+         assert_eq!(rx.recv().unwrap().sync_start, 23);
++        trace.frame.post_flip_ns = 800000;
+         trace.frame.cursor_pass_ns = 42100;
+         assert!(!trace.present(3, t, t, t, false));
+         let sample = rx.recv().unwrap();
+@@ -379,7 +382,7 @@
+         assert_eq!(row.trim().split(',').count(), HEADER.split(',').count());
+         assert_eq!(
+             row.trim(),
+-            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,42100,0,0,0,4,0,0,0"
++            "3,0,0,0,0,0,0,0,0,0,4000,4000,4000,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,42100,0,800000,0,0,4,0,0,0"
+         );
+     }
+ }

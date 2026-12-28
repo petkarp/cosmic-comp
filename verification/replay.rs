@@ -6,7 +6,10 @@ include!(env!("TIMINGS_RS"));
 fn main() {
     use std::io::BufRead;
     let interval: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
-    let batch = std::env::args().nth(2).as_deref() == Some("--batch");
+    let mode = std::env::args().nth(2);
+    let batch = mode.as_deref() == Some("--batch");
+    let motion = mode.as_deref() == Some("--motion");
+    let (mut extended, mut new_late, mut new_tight) = (0, 0, 0);
     let ns = Duration::from_nanos;
     let mut t = Timings {
         refresh_interval_ns: Some(NonZeroU64::new(interval).unwrap()),
@@ -29,7 +32,7 @@ fn main() {
         let v: Vec<u64> = line
             .unwrap()
             .split(',')
-            .take(16) // Later columns can include nonnumeric client attribution.
+            .take(if motion { 32 } else { 16 }) // Later columns can include nonnumeric client attribution.
             .map(|s| s.parse().unwrap())
             .collect();
         assert!(v.len() >= 16);
@@ -45,6 +48,28 @@ fn main() {
         }
         let (target, wait) = t.next_frame(now);
         let wait = if batch { t.batch_delay(now, target, wait) } else { wait };
+        // Cursor changes are a proxy. The trace lacks input timestamps and
+        // does not distinguish forced redraws or simultaneous key events.
+        let wait = if motion {
+            assert!(v.len() >= 32, "motion replay requires plane data");
+            let recorded = ns(v[2] - v[1]);
+            if v[30] == 1 && !recorded.is_zero() && !wait.is_zero() && target == ns(v[10]) {
+                let age = (ns(interval) / 4).saturating_sub(recorded);
+                let proposed = t.motion_delay(now, target, now.saturating_sub(age), recorded);
+                let extra = proposed.saturating_sub(recorded);
+                let before = ns(v[9]);
+                let after = before + extra;
+                let tight = target.saturating_sub(Duration::from_millis(1));
+                extended += usize::from(!extra.is_zero());
+                new_late += usize::from(before <= target && after > target);
+                new_tight += usize::from(before <= tight && after > tight);
+                recorded + extra
+            } else {
+                recorded
+            }
+        } else {
+            wait
+        };
         // Keep the observed dispatch lag and submission cost. No simulated
         // change to subsequent event arrival or actual presentation times.
         let submitted = now + wait + ns(v[9] - v[2]);
@@ -78,6 +103,9 @@ fn main() {
             t.previous_frames.pop_front();
         }
         last = presented;
+    }
+    if motion {
+        println!("extended={extended} additional_late={new_late} additional_under_1ms={new_tight}");
     }
     println!(
         "frames={frames} submitted_after_target={misses} under_1ms={close} total_wait_ns={wait_ns}"

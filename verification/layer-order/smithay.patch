@@ -1,0 +1,47 @@
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -499,6 +499,9 @@
+         let mut element_damage = std::mem::take(&mut self.element_damage);
+
+         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
++        // A newly inserted surface can shift every index below it. Only
++        // scan for crossings on the first shift, never on a stable frame.
++        let mut relative_order = None;
+         let mut render_element_z_index = 0;
+         for element in elements.iter() {
+             let element_id = element.id();
+@@ -544,12 +547,33 @@
+             self.element_damage_index.push(self.damage.len());
+             if element_last_state
+                 .map(|s| {
++                    let mut comparison_index = render_element_z_index;
++                    if let [old] = s.last_instances.as_slice() {
++                        if old.last_z_index != render_element_z_index
++                            && *relative_order.get_or_insert_with(|| {
++                                // Include even occluded elements conservatively.
++                                let mut previous = None;
++                                elements.iter().all(|candidate| {
++                                    let Some(state) = self.last_state.elements.get(candidate.id()) else {
++                                        return true;
++                                    };
++                                    let [instance] = state.last_instances.as_slice() else {
++                                        return false;
++                                    };
++                                    let z = instance.last_z_index;
++                                    previous.replace(z).map_or(true, |index| index < z)
++                                })
++                            })
++                        {
++                            comparison_index = old.last_z_index;
++                        }
++                    }
+                     !s.instance_matches(
+                         element_src,
+                         element_geometry,
+                         element_transform,
+                         element_alpha,
+-                        render_element_z_index,
++                        comparison_index,
+                         element_is_framebuffer_effect,
+                     )
+                 })

@@ -29,6 +29,7 @@ for candidate in (False, True):
     methods = methods.replace("super::take_input", "take_input")
     code = timings + state + Path("verification/scheduler.rs").read_text().replace(
         "// QUEUE METHODS", methods)
+    code += "\nstruct TestTrace { work: TestWork }\n"
     name = "candidate" if candidate else "baseline"
     path = out / (name + ".rs")
     path.write_text(code)
